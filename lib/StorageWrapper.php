@@ -4,6 +4,8 @@ namespace OCA\FolderProtection;
 use OCA\FolderProtection\DAV\FolderLocked;
 use OCA\FolderProtection\Service\NotificationService;
 use OCP\Files\NotPermittedException;
+use OCP\IL10N;
+use OCP\L10N\IFactory;
 use OC\Files\Storage\Wrapper\Wrapper;
 use Psr\Log\LoggerInterface;
 
@@ -13,12 +15,22 @@ class StorageWrapper extends Wrapper {
     private NotificationService $notificationService;
     /** @var string|null Mount point do storage (ex: '/ncadmin/') — usado para reconstruir o path DAV */
     private ?string $mountPoint;
+    private ?IL10N $l10n = null;
 
     public function __construct($parameters) {
         parent::__construct($parameters);
         $this->protectionChecker   = $parameters['protectionChecker'];
         $this->notificationService = $parameters['notificationService'];
         $this->mountPoint          = $parameters['mountPoint'] ?? null;
+    }
+
+    /**
+     * Translated error message. Resolved lazily: the wrapper is built for every storage
+     * on every request, and most of them never refuse anything.
+     */
+    private function t(string $text): string {
+        $this->l10n ??= \OCP\Server::get(IFactory::class)->get('folder_protection');
+        return $this->l10n->t($text);
     }
 
     /**
@@ -75,6 +87,30 @@ class StorageWrapper extends Wrapper {
         return false;
     }
 
+    /**
+     * files_trashbin "deletes" an item on the home storage by moving it to
+     * files_trashbin/files/<name>.d<timestamp> on that same storage. Such a move is a
+     * delete, not a move out of the protected scope, so it must follow the delete rules.
+     *
+     * Blocking it is not harmless: when the trash move throws, Trashbin::move2trash()
+     * falls back to unlink/rmdir on the original, so the item is deleted PERMANENTLY
+     * (and for folders the client still gets a 403). Only the home storage has this
+     * layout; for an external mount buildCheckPath() prefixes the mount point, so a
+     * folder literally named files_trashbin there never matches.
+     */
+    private function isTrashTarget(string $target): bool {
+        return str_starts_with(ltrim($this->buildCheckPath($target), '/'), 'files_trashbin/');
+    }
+
+    /**
+     * Same verdict as unlink()/rmdir() plus beforeUnbind: an item may be deleted unless
+     * it is itself protected or contains a protected folder.
+     */
+    private function isDeletableByPolicy(string $checkPath): bool {
+        return !$this->protectionChecker->isProtected($checkPath)
+            && !$this->protectionChecker->hasProtectedDescendant($checkPath);
+    }
+
     private function sendProtectionNotification(string $path, string $action): void {
         $this->notificationService->notifyBlocked($path, $action);
     }
@@ -121,32 +157,47 @@ class StorageWrapper extends Wrapper {
         // protected folder (e.g. sync temp-file pattern) must remain allowed.
         if ($this->isProtectedAny($srcPath) && !$this->isProtectedAny($tgtPath)) {
             $this->sendProtectionNotification($srcPath, 'copy');
-            throw new FolderLocked('This folder is protected and cannot be copied.');
+            throw new FolderLocked($this->t('This folder is protected and cannot be copied.'));
         }
         return $this->storage->copy($source, $target);
     }
 
-    public function rename(string $source, string $target): bool {
+    /**
+     * Rules for a move whose source and target are both on this storage. Shared by
+     * rename() and by moveFromStorage() when the source storage is this one, which is
+     * how Nextcloud moves a finished upload's .part file onto the real name and how
+     * files_trashbin moves a deleted item into files_trashbin/ (see isTrashTarget()).
+     *
+     * @throws FolderLocked
+     */
+    private function assertSameStorageMoveAllowed(string $source, string $target): void {
         $srcPath = $this->buildCheckPath($source);
         $tgtPath = $this->buildCheckPath($target);
+        if ($this->isTrashTarget($target) && $this->isDeletableByPolicy($srcPath)) {
+            return;
+        }
         // Block only when moving OUT of a protected scope; renaming within the same
         // protected folder (e.g. write-to-temp-then-rename sync pattern) must stay allowed.
         if ($this->isProtectedAny($srcPath) && !$this->isProtectedAny($tgtPath)) {
             \OCP\Server::get(LoggerInterface::class)->warning("FolderProtection: blocked rename/move out of protected folder: $source → $target");
             $this->sendProtectionNotification($srcPath, 'move');
-            throw new FolderLocked("Moving protected folders is not allowed");
+            throw new FolderLocked($this->t('This folder is protected and cannot be moved.'));
         }
         if ($this->protectionChecker->isProtected($tgtPath)) {
             \OCP\Server::get(LoggerInterface::class)->warning("FolderProtection: blocked rename to protected path: $target");
-            throw new FolderLocked("Cannot move or rename to a protected folder path");
+            throw new FolderLocked($this->t('Cannot move to a protected folder path.'));
         }
+    }
+
+    public function rename(string $source, string $target): bool {
+        $this->assertSameStorageMoveAllowed($source, $target);
         return $this->storage->rename($source, $target);
     }
 
     public function unlink(string $path): bool {
         if ($this->protectionChecker->isProtected($this->buildCheckPath($path))) {
             $this->sendProtectionNotification($path, 'delete');
-            throw new FolderLocked('This folder is protected and cannot be deleted.');
+            throw new FolderLocked($this->t('This folder is protected and cannot be deleted.'));
         }
         return $this->storage->unlink($path);
     }
@@ -154,23 +205,32 @@ class StorageWrapper extends Wrapper {
     public function copyFromStorage(\OCP\Files\Storage\IStorage $sourceStorage, string $sourceInternalPath, string $targetInternalPath): bool {
         if (!empty($sourceInternalPath) && $this->isProtectedAny($sourceInternalPath)) {
             $this->sendProtectionNotification($sourceInternalPath, 'copy');
-            throw new FolderLocked('This folder is protected and cannot be copied.');
+            throw new FolderLocked($this->t('This folder is protected and cannot be copied.'));
         }
 
         if ($this->protectionChecker->isProtected($targetInternalPath)) {
-            throw new FolderLocked('Cannot copy into protected folders.');
+            throw new FolderLocked($this->t('Cannot copy into protected folders.'));
         }
 
         return parent::copyFromStorage($sourceStorage, $sourceInternalPath, $targetInternalPath);
     }
 
     public function moveFromStorage(\OCP\Files\Storage\IStorage $sourceStorage, string $sourceInternalPath, string $targetInternalPath): bool {
+        if ($sourceStorage->getId() === $this->getId()) {
+            $this->assertSameStorageMoveAllowed($sourceInternalPath, $targetInternalPath);
+            return parent::moveFromStorage($sourceStorage, $sourceInternalPath, $targetInternalPath);
+        }
+        // Cross-storage, e.g. files_trashbin moving a deleted item from an external
+        // mount into the home trash. The source path is checked as-is, like below.
+        if ($this->isTrashTarget($targetInternalPath) && $this->isDeletableByPolicy($sourceInternalPath)) {
+            return parent::moveFromStorage($sourceStorage, $sourceInternalPath, $targetInternalPath);
+        }
         if ($this->isProtectedAny($sourceInternalPath)) {
             $this->sendProtectionNotification($sourceInternalPath, 'move');
-            throw new FolderLocked('This folder is protected and cannot be moved.');
+            throw new FolderLocked($this->t('This folder is protected and cannot be moved.'));
         }
         if ($this->protectionChecker->isProtected($targetInternalPath)) {
-            throw new FolderLocked('Cannot move to a protected folder path.');
+            throw new FolderLocked($this->t('Cannot move to a protected folder path.'));
         }
         return parent::moveFromStorage($sourceStorage, $sourceInternalPath, $targetInternalPath);
     }
@@ -178,7 +238,7 @@ class StorageWrapper extends Wrapper {
     public function rmdir(string $path): bool {
         if ($this->protectionChecker->isProtected($this->buildCheckPath($path))) {
             $this->sendProtectionNotification($path, 'delete');
-            throw new FolderLocked('This folder is protected and cannot be removed.');
+            throw new FolderLocked($this->t('This folder is protected and cannot be deleted.'));
         }
         return $this->storage->rmdir($path);
     }
@@ -202,7 +262,7 @@ class StorageWrapper extends Wrapper {
     public function mkdir(string $path): bool {
         if ($this->protectionChecker->isProtected($this->buildCheckPath($path))) {
             $this->sendProtectionNotification($path, 'create');
-            throw new FolderLocked('Cannot create directory: target is protected or inside a protected folder.');
+            throw new FolderLocked($this->t('Cannot create this folder: its path is protected or inside a protected folder.'));
         }
         return $this->storage->mkdir($path);
     }

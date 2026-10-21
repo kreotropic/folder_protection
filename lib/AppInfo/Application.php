@@ -43,6 +43,8 @@ use OCA\FolderProtection\Service\NotificationService;
  */
 class Application extends App implements IBootstrap {
     public const APP_ID = 'folder_protection';
+    /** App config key (bool, default true): show the lock icons in the file list to every user. */
+    public const CONFIG_SHOW_LOCK_ICONS = 'show_lock_icons';
     private const STORAGE_WRAPPER_PRIORITY = -10;
     /**
      * Evita registar o wrapper várias vezes se o hook for chamado múltiplas vezes.
@@ -98,7 +100,8 @@ class Application extends App implements IBootstrap {
                 $c->get(ProtectionChecker::class),
                 $c->get(NotificationService::class),
                 $c->get(LoggerInterface::class),
-                $c->get(\OCP\L10N\IFactory::class)->get('folder_protection')
+                $c->get(\OCP\L10N\IFactory::class)->get('folder_protection'),
+                $c->get(\OCA\FolderProtection\Service\DeleteGuardService::class)
             );
         });
 
@@ -106,7 +109,8 @@ class Application extends App implements IBootstrap {
         $context->registerService(ProtectionPropertyPlugin::class, function ($c) {
             return new ProtectionPropertyPlugin(
                 $c->get(ProtectionChecker::class),
-                $c->get(LoggerInterface::class)
+                $c->get(LoggerInterface::class),
+                $c->get(\OCA\FolderProtection\Service\DeleteGuardService::class)
             );
         });
 
@@ -114,7 +118,8 @@ class Application extends App implements IBootstrap {
         $context->registerService(LockPlugin::class, function ($c) {
             return new LockPlugin(
                 $c->get(ProtectionChecker::class),
-                $c->get(LoggerInterface::class)
+                $c->get(LoggerInterface::class),
+                $c->get(\OCP\L10N\IFactory::class)->get('folder_protection')
             );
         });
 
@@ -201,6 +206,12 @@ class Application extends App implements IBootstrap {
         
         // ✅ Carregar script SEMPRE (não apenas em Files)
         \OCP\Util::addScript(self::APP_ID, 'folder-protection-ui');
+
+        // Global "show lock icons" setting, read by folder-protection-ui.js and the admin
+        // page. Lazy: only evaluated when an HTML page is actually rendered.
+        $context->getAppContainer()->get(\OCP\AppFramework\Services\IInitialState::class)
+            ->provideLazyInitialState(self::CONFIG_SHOW_LOCK_ICONS, fn () => \OCP\Server::get(\OCP\IAppConfig::class)
+                ->getValueBool(self::APP_ID, self::CONFIG_SHOW_LOCK_ICONS, true));
 
         $logger->debug('FolderProtection: UI script registered globally');
     }

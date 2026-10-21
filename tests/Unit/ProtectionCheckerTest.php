@@ -288,6 +288,28 @@ class ProtectionCheckerTest extends TestCase {
     }
 
     // -------------------------------------------------------------------------
+    // getProtectedAncestors
+    // -------------------------------------------------------------------------
+
+    public function testGetProtectedAncestors_NearestFirst(): void {
+        $checker = $this->checkerWithProtected(['/files/A', '/files/A/B', '/files/X']);
+        $this->assertSame(['/files/A/B', '/files/A'], $checker->getProtectedAncestors('/files/A/B/c.txt'));
+    }
+
+    public function testGetProtectedAncestors_ExcludesThePathItself(): void {
+        $checker = $this->checkerWithProtected(['/files/A']);
+        $this->assertSame([], $checker->getProtectedAncestors('/files/A'));
+        $this->assertSame(['/files/A'], $checker->getProtectedAncestors('files/A/sub/'));
+    }
+
+    public function testGetProtectedAncestors_DoesNotMatchPartialSegment(): void {
+        $checker = $this->checkerWithProtected(['/files/A', '/__groupfolders/1']);
+        $this->assertSame([], $checker->getProtectedAncestors('/files/AB/c.txt'));
+        $this->assertSame([], $checker->getProtectedAncestors('/__groupfolders/10/c.txt'));
+        $this->assertSame(['/__groupfolders/1'], $checker->getProtectedAncestors('/__groupfolders/1/c.txt'));
+    }
+
+    // -------------------------------------------------------------------------
     // clearCacheForPath
     // -------------------------------------------------------------------------
 

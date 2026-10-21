@@ -3,6 +3,11 @@ import ProtectedFoldersWidget from './components/ProtectedFoldersWidget.vue'
 
 let registered = false
 
+/**
+ * Register the widget with the dashboard, once.
+ *
+ * @param {object} dashboard the OCA.Dashboard API
+ */
 function register(dashboard) {
 	if (registered) {
 		return
@@ -12,9 +17,14 @@ function register(dashboard) {
 		const View = Vue.extend(ProtectedFoldersWidget)
 		new View().$mount(el)
 	})
-	console.log('[FolderProtection] widget registered successfully')
 }
 
+/**
+ * Whether the value is the dashboard API (it may not be assigned yet).
+ *
+ * @param {object|undefined} value candidate for OCA.Dashboard
+ * @return {boolean}
+ */
 function isDashboardApi(value) {
 	return value && typeof value.register === 'function'
 }
@@ -26,6 +36,9 @@ function isDashboardApi(value) {
 // dashboard app has mounted, a few milliseconds before that pass on a fast
 // server. Polling for it lost that race almost every time, leaving the widget
 // on its loading spinner, so register from a setter the moment it is assigned.
+/**
+ * Register now if the dashboard API exists, else as soon as it is assigned.
+ */
 function waitForDashboard() {
 	if (isDashboardApi(window.OCA?.Dashboard)) {
 		register(window.OCA.Dashboard)
@@ -46,7 +59,7 @@ function waitForDashboard() {
 				}
 			},
 		})
-	} catch (e) {
+	} catch {
 		// OCA.Dashboard not redefinable; the poll below still covers it.
 	}
 

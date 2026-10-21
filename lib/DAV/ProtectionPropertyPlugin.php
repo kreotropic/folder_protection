@@ -4,6 +4,7 @@ declare(strict_types=1);
 namespace OCA\FolderProtection\DAV;
 
 use OCA\FolderProtection\ProtectionChecker;
+use OCA\FolderProtection\Service\DeleteGuardService;
 use Sabre\DAV\ServerPlugin;
 use Sabre\DAV\PropFind;
 use Sabre\DAV\INode;
@@ -31,12 +32,16 @@ class ProtectionPropertyPlugin extends ServerPlugin {
     // Propriedade OwnCloud de permissões — lida pelo cliente desktop para decidir operações
     const PROP_OC_PERMISSIONS = '{http://owncloud.org/ns}permissions';
 
+    private DeleteGuardService $deleteGuard;
+
     public function __construct(
         ProtectionChecker $protectionChecker,
-        LoggerInterface $logger
+        LoggerInterface $logger,
+        DeleteGuardService $deleteGuard
     ) {
         $this->protectionChecker = $protectionChecker;
         $this->logger = $logger;
+        $this->deleteGuard = $deleteGuard;
     }
 
     /**
@@ -88,6 +93,22 @@ class ProtectionPropertyPlugin extends ServerPlugin {
                 if ($this->protectionChecker->hasProtectedDescendant($candidate)) {
                     $blocksDelete = true;
                     break;
+                }
+            }
+        }
+
+        // Mass deletion guard: while it has stopped this user in a protected folder, the
+        // whole content is advertised as non-deletable to them, so their desktop client
+        // restores what was removed locally instead of retrying the DELETE until the
+        // block ends. See DeleteGuardService.
+        if (!$blocksDelete) {
+            $userId = $this->deleteGuard->getCurrentUserId();
+            if ($userId !== null && $this->deleteGuard->hasActiveTrips($userId)) {
+                foreach ($candidates as $candidate) {
+                    if ($this->deleteGuard->isTrippedAny($userId, $this->protectionChecker->getProtectedAncestors($candidate))) {
+                        $blocksDelete = true;
+                        break;
+                    }
                 }
             }
         }

@@ -3,6 +3,7 @@ declare(strict_types=1);
 
 namespace OCA\FolderProtection\Controller;
 
+use OCA\FolderProtection\AppInfo\Application;
 use OCA\FolderProtection\ProtectionChecker;
 use OCP\App\IAppManager;
 use OCP\AppFramework\Controller;
@@ -11,6 +12,7 @@ use OCP\AppFramework\Http\Attribute\NoCSRFRequired;
 use OCP\AppFramework\Http\JSONResponse;
 use OCP\Files\IRootFolder;
 use OCP\Files\Folder;
+use OCP\IAppConfig;
 use OCP\IDBConnection;
 use OCP\IRequest;
 use OCP\ICacheFactory;
@@ -39,6 +41,7 @@ class AdminController extends Controller {
     private IAppManager $appManager;
     private IUserSession $userSession;
     private IRootFolder $rootFolder;
+    private IAppConfig $appConfig;
 
     public function __construct(
         string $appName,
@@ -49,7 +52,8 @@ class AdminController extends Controller {
         ICacheFactory $cacheFactory,
         IAppManager $appManager,
         IUserSession $userSession,
-        IRootFolder $rootFolder
+        IRootFolder $rootFolder,
+        IAppConfig $appConfig
     ) {
         parent::__construct($appName, $request);
         $this->db = $db;
@@ -59,6 +63,7 @@ class AdminController extends Controller {
         $this->appManager = $appManager;
         $this->userSession = $userSession;
         $this->rootFolder = $rootFolder;
+        $this->appConfig = $appConfig;
     }
 
     /**
@@ -259,6 +264,18 @@ class AdminController extends Controller {
                 'message' => 'Error clearing cache: ' . $e->getMessage()
             ], 500);
         }
+    }
+
+    /**
+     * Show or hide the lock icons in the file list for every user (admin only).
+     * Read back by Application::boot() as the show_lock_icons initial state.
+     */
+    public function saveDisplaySettings(bool $showLockIcons): JSONResponse {
+        $this->appConfig->setValueBool(Application::APP_ID, Application::CONFIG_SHOW_LOCK_ICONS, $showLockIcons);
+        return new JSONResponse([
+            'success' => true,
+            'showLockIcons' => $showLockIcons,
+        ]);
     }
 
     /**

@@ -1,1158 +1,623 @@
 <template>
-    <div class="folder-protection-admin">
-        <!-- Botão para abrir o modal de adição -->
-        <div class="add-protection-section">
-            <button @click="openAddModal" class="button primary">
-                <span class="icon icon-add"></span>
-                {{ t('folder_protection', 'Add Protection') }}
-            </button>
-        </div>
+	<div class="fp-admin">
+		<PausedDeletionsBanner ref="banner" :trips="guardTrips" @released="onReleased" />
 
-        <!-- Preferências de visualização -->
-        <h3 class="settings-title">{{ t('folder_protection', 'Settings') }}</h3>
-        <div class="display-settings">
-            <label class="lock-toggle-label">
-                <input type="checkbox" v-model="showLocks" @change="onToggleLocks" />
-                <span class="lock-icon-inline" v-html="lockIconSvg"></span>
-                {{ t('folder_protection', 'Show lock icons on protected folders in the file list') }}
-            </label>
-        </div>
+		<FpTabs
+			ref="tabs"
+			id-prefix="fp"
+			:tabs="tabs"
+			:selected="currentTab"
+			:aria-label="t('folder_protection', 'Folder protection')"
+			@select="selectTab" />
 
-        <!-- Indicador de carregamento -->
-        <div v-if="loading" class="loading-container">
-            <span class="icon-loading"></span>
-            {{ t('folder_protection', 'Loading protected folders...') }}
-        </div>
+		<!-- Tab: protected folders -->
+		<section
+			v-show="currentTab === 'folders'"
+			id="fp-panel-folders"
+			role="tabpanel"
+			aria-labelledby="fp-tab-folders"
+			class="fp-panel">
+			<div class="fp-toolbar">
+				<div class="fp-toolbar__search" role="search">
+					<NcTextField
+						ref="search"
+						v-model="search"
+						:label="t('folder_protection', 'Search by name, path or reason')"
+						:show-trailing-button="search !== ''"
+						trailing-button-icon="close"
+						:trailing-button-label="t('folder_protection', 'Clear search')"
+						@trailing-button-click="clearSearch">
+						<template #icon>
+							<NcIconSvgWrapper :path="mdiMagnify" :size="20" />
+						</template>
+					</NcTextField>
+				</div>
+				<NcButton variant="primary" @click="showAddModal = true">
+					<template #icon>
+						<NcIconSvgWrapper :path="mdiPlus" :size="20" />
+					</template>
+					{{ t('folder_protection', 'Add protection') }}
+				</NcButton>
+			</div>
 
-        <!-- Lista de pastas protegidas -->
-        <div v-else-if="folders.length > 0" class="protected-folders-list">
-            <h3>{{ t('folder_protection', 'Protected Folders') }}</h3>
-            <div v-for="folder in folders" :key="folder.id" class="folder-item">
-                <div class="folder-icon">
-                    <span class="folder-img icon-folder"></span>
-                    <span v-if="folder.mountPoint" class="group-badge" :title="t('folder_protection', 'Group Folder')">👥</span>
-                    <span class="lock-overlay" v-html="lockIconSvg"></span>
-                </div>
-                <div class="folder-details">
-                    <div class="folder-path">
-                        <template v-if="folder.mountPoint">
-                            <strong class="folder-mount">{{ folder.mountPoint }}</strong>
-                            <div class="folder-internal">
-                                <span class="internal-label">{{ t('folder_protection', 'Internal ID:') }}</span>
-                                <code class="internal-path">{{ folder.path }}</code>
-                            </div>
-                        </template>
-                        <template v-else>
-                            {{ folder.path }}
-                        </template>
-                    </div>
-                    <div class="folder-meta">
-                        <span v-if="folder.created_by">
-                            {{ t('folder_protection', 'Created by') }}: {{ folder.created_by }}
-                        </span>
-                        <span v-if="folder.created_at">
-                            | {{ formatDate(folder.created_at) }}
-                        </span>
-                    </div>
-                    <div v-if="editingFolderId === folder.id" class="folder-edit">
-                        <textarea v-model="editingReason"
-                                  rows="2"
-                                  :placeholder="t('folder_protection', 'Why is this folder protected?')"
-                                  class="reason-textarea"></textarea>
-                        <div class="edit-actions">
-                            <button class="button" @click="cancelEdit">
-                                {{ t('folder_protection', 'Cancel') }}
-                            </button>
-                            <button class="button primary" :disabled="savingEdit" @click="saveEdit(folder)">
-                                {{ savingEdit ? t('folder_protection', 'Saving...') : t('folder_protection', 'Save') }}
-                            </button>
-                        </div>
-                    </div>
-                    <div v-else-if="folder.reason" class="folder-reason">
-                        <span class="reason-label">{{ t('folder_protection', 'Reason:') }}</span>{{ folder.reason }}
-                    </div>
-                </div>
-                <div class="folder-actions">
-                    <button @click="startEdit(folder)"
-                            class="button icon-rename"
-                            :title="t('folder_protection', 'Edit reason')">
-                    </button>
-                    <button @click="removeProtection(folder)"
-                            class="button icon-delete"
-                            :title="t('folder_protection', 'Remove protection')">
-                    </button>
-                </div>
-            </div>
-        </div>
+			<p class="hidden-visually" aria-live="polite">
+				{{ searchStatus }}
+			</p>
 
-        <!-- Estado vazio -->
-        <div v-else class="empty-content">
-            <div class="icon-folder"></div>
-            <h3>{{ t('folder_protection', 'No protected folders') }}</h3>
-            <p>{{ t('folder_protection', 'Add folders to protect them from being moved, copied, or deleted.') }}</p>
-        </div>
+			<NcLoadingIcon
+				v-if="loading"
+				class="fp-loading"
+				:size="32"
+				:name="t('folder_protection', 'Loading protected folders…')" />
 
-        <!-- Modal de adicionar proteção -->
-        <div v-if="showAddModal" class="modal-overlay" @click.self="closeModal">
-            <div class="modal-content" @click.stop>
-                <h3>{{ t('folder_protection', 'Add Folder Protection') }}</h3>
+			<NcEmptyContent
+				v-else-if="rows.length === 0"
+				:name="t('folder_protection', 'No protected folders')"
+				:description="t('folder_protection', 'Add folders to protect them from being moved, copied, or deleted.')">
+				<template #icon>
+					<NcIconSvgWrapper :path="mdiFolderLockOutline" />
+				</template>
+			</NcEmptyContent>
 
-                <div class="fp-modal-body">
-                <transition name="fp-switch">
-                <!-- Modo picker: ocupa toda a área do modal -->
-                <div v-if="pickerMode" key="picker" class="fp-picker-panel">
-                    <FolderPicker
-                        :fullHeight="true"
-                        @done="onPickerDone"
-                        @cancel="pickerMode = false"
-                    />
-                </div>
+			<NcEmptyContent
+				v-else-if="filteredRows.length === 0"
+				:name="t('folder_protection', 'No protected folder matches your search')"
+				:description="t('folder_protection', 'Try another name, path or reason.')">
+				<template #icon>
+					<NcIconSvgWrapper :path="mdiMagnify" />
+				</template>
+				<template #action>
+					<NcButton @click="clearSearch">
+						{{ t('folder_protection', 'Clear search') }}
+					</NcButton>
+				</template>
+			</NcEmptyContent>
 
-                <!-- Modo normal: tabs + formulário -->
-                <div v-else key="form" class="fp-form-panel">
-                    <!-- Tabs (só visível se groupfolders disponível) -->
-                    <div v-if="groupFoldersAvailable" class="tabs">
-                        <button
-                            class="tab-btn"
-                            :class="{ active: activeTab === 'groupfolders' }"
-                            @click="activeTab = 'groupfolders'">
-                            {{ t('folder_protection', 'Group Folders') }}
-                        </button>
-                        <button
-                            class="tab-btn"
-                            :class="{ active: activeTab === 'custom' }"
-                            @click="activeTab = 'custom'">
-                            {{ t('folder_protection', 'Custom Path') }}
-                        </button>
-                    </div>
+			<ul v-else class="fp-folders">
+				<li v-for="row in filteredRows" :key="row.folder.id" class="fp-folder">
+					<ProtectedFolderIcon />
 
-                    <!-- Tab: Group Folders -->
-                    <div v-if="activeTab === 'groupfolders' && groupFoldersAvailable" class="fp-tab-content">
-                        <div v-if="loadingGroupFolders" class="loading-container">
-                            <span class="icon-loading"></span>
-                            {{ t('folder_protection', 'Loading group folders...') }}
-                        </div>
-                        <div v-else-if="groupFolders.length === 0" class="empty-content" style="padding: 30px 0">
-                            <p>{{ t('folder_protection', 'No group folders found.') }}</p>
-                        </div>
-                        <div v-else class="group-folders-list">
-                            <div v-for="gf in groupFolders" :key="gf.id" class="gf-item">
-                                <div class="gf-info">
-                                    <div class="gf-name">📂 {{ gf.mountPoint }}</div>
-                                    <div class="gf-path">{{ gf.path }}</div>
-                                    <div v-if="gf.protected && gf.reason" class="gf-reason">{{ gf.reason }}</div>
-                                </div>
-                                <div class="gf-actions">
-                                    <span v-if="gf.protected && !gf.partialProtection" class="badge-protected">
-                                        <span class="lock-icon-inline" v-html="lockIconSvg"></span>
-                                        {{ t('folder_protection', 'Protected') }}
-                                    </span>
-                                    <span v-if="gf.partialProtection" class="badge-partial"
-                                          :title="t('folder_protection', 'Protected via custom path ({path}). This only blocks folder name creation but does not fully protect the group folder from deletion or move. Remove and re-add via Group Folders tab.', { path: gf.protectionPath || '/files/' + gf.mountPoint })">
-                                        ⚠️ {{ t('folder_protection', 'Partial') }}
-                                    </span>
-                                    <button
-                                        v-if="gf.protected"
-                                        class="button"
-                                        @click="unprotectGroupFolder(gf)">
-                                        {{ t('folder_protection', 'Remove') }}
-                                    </button>
-                                    <button
-                                        v-else
-                                        class="button primary"
-                                        @click="openReasonDialog(gf)">
-                                        {{ t('folder_protection', 'Protect') }}
-                                    </button>
-                                </div>
-                            </div>
-                        </div>
+					<div class="fp-folder__body">
+						<div class="fp-folder__title">
+							<span class="fp-folder__name">{{ row.name }}</span>
+							<span v-if="row.isGroupFolder" class="fp-folder__badge">
+								{{ t('folder_protection', 'Team folder') }}
+							</span>
+						</div>
 
-                        <!-- Dialog de motivo (inline) -->
-                        <div v-if="showReasonDialog" class="reason-dialog-overlay" @click.self="cancelReasonDialog">
-                            <div class="reason-dialog">
-                                <h4>{{ t('folder_protection', 'Protect "{name}"?', { name: pendingGroupFolder && pendingGroupFolder.mountPoint }) }}</h4>
-                                <div class="form-group">
-                                    <label>{{ t('folder_protection', 'Reason (optional)') }}</label>
-                                    <textarea
-                                        v-model="pendingReason"
-                                        :placeholder="t('folder_protection', 'Why is this folder protected?')"
-                                        rows="3"
-                                        autofocus
-                                    ></textarea>
-                                </div>
-                                <div class="form-actions">
-                                    <button class="button" @click="cancelReasonDialog">
-                                        {{ t('folder_protection', 'Cancel') }}
-                                    </button>
-                                    <button class="button primary" :disabled="submitting" @click="confirmProtectGroupFolder">
-                                        {{ submitting ? t('folder_protection', 'Adding...') : t('folder_protection', 'Confirm') }}
-                                    </button>
-                                </div>
-                            </div>
-                        </div>
-                    </div>
+						<form
+							v-if="editingFolderId === row.folder.id"
+							class="fp-folder__edit"
+							@submit.prevent="saveEdit(row.folder)">
+							<NcTextArea
+								ref="reasonInput"
+								v-model="editingReason"
+								:label="t('folder_protection', 'Reason (optional)')"
+								:placeholder="t('folder_protection', 'Why is this folder protected?')"
+								resize="vertical"
+								rows="3"
+								@keydown.esc.stop="cancelEdit" />
+							<div class="fp-folder__edit-actions">
+								<NcButton @click="cancelEdit">
+									{{ t('folder_protection', 'Cancel') }}
+								</NcButton>
+								<NcButton type="submit" variant="primary" :disabled="savingEdit">
+									{{ savingEdit ? t('folder_protection', 'Saving…') : t('folder_protection', 'Save') }}
+								</NcButton>
+							</div>
+						</form>
+						<!-- v-text: pre-line would also show the template's own line breaks -->
+						<p v-else-if="row.folder.reason" class="fp-folder__reason" v-text="row.folder.reason" />
 
-                    <!-- Tab: Custom Path -->
-                    <div v-if="activeTab === 'custom' || !groupFoldersAvailable" class="fp-tab-content">
-                        <form @submit.prevent="addProtection">
-                            <div class="form-group">
-                                <label for="folder-path">
-                                    {{ t('folder_protection', 'Folder Path') }}
-                                </label>
-                                <div class="path-input-wrapper">
-                                    <span class="path-prefix">/files/</span>
-                                    <input
-                                        id="folder-path"
-                                        v-model="newFolder.folderName"
-                                        type="text"
-                                        :placeholder="t('folder_protection', 'folder or folder/sub/target')"
-                                        required
-                                    />
-                                    <button type="button"
-                                            class="button fp-browse-btn"
-                                            @click="pickerMode = true"
-                                            :title="t('folder_protection', 'Browse folders')">
-                                        📂
-                                    </button>
-                                </div>
-                                <p class="form-hint">
-                                    {{ t('folder_protection', 'Full path will be: /files/{name}', { name: newFolder.folderName || 'folder/sub/target' }) }}
-                                    <span v-if="existsChecking" class="exists-checking">⏳</span>
-                                    <span v-else-if="existsResult === true" class="exists-ok">✔ {{ t('folder_protection', 'Folder found') }}</span>
-                                </p>
-                                <p v-if="existsResult === false" class="form-error">
-                                    ❌ {{ t('folder_protection', 'Folder not found. Create it first or check the path.') }}
-                                </p>
-                                <p v-if="existsResult === 'file'" class="form-error">
-                                    ❌ {{ t('folder_protection', 'This path points to a file, not a folder.') }}
-                                </p>
-                                <p v-if="matchingGroupFolder" class="form-warning">
-                                    ⚠️ {{ t('folder_protection', '"{name}" is a Group Folder. Use the Group Folders tab for full protection — this custom path only blocks name creation but does not protect the group folder from deletion or move.', { name: newFolder.folderName }) }}
-                                </p>
-                            </div>
-                            <div class="form-group">
-                                <label for="folder-reason">
-                                    {{ t('folder_protection', 'Reason (optional)') }}
-                                </label>
-                                <textarea
-                                    id="folder-reason"
-                                    v-model="newFolder.reason"
-                                    :placeholder="t('folder_protection', 'Why is this folder protected?')"
-                                    rows="3"
-                                ></textarea>
-                            </div>
-                            <div v-if="error" class="error-message">{{ error }}</div>
-                            <div class="form-actions">
-                                <button type="button" @click="closeModal" class="button">
-                                    {{ t('folder_protection', 'Cancel') }}
-                                </button>
-                                <button type="submit" class="button primary" :disabled="!canSubmit">
-                                    {{ submitting ? t('folder_protection', 'Adding...') : t('folder_protection', 'Add Protection') }}
-                                </button>
-                            </div>
-                        </form>
-                    </div>
+						<p class="fp-folder__meta">
+							<code class="fp-folder__path">{{ row.folder.path }}</code>
+							<template v-if="row.created">
+								<span aria-hidden="true"> · </span>
+								<span>{{ row.created }}</span>
+							</template>
+						</p>
+					</div>
 
-                    <!-- Botão fechar quando em tab groupfolders -->
-                    <div v-if="activeTab === 'groupfolders' && groupFoldersAvailable && !showReasonDialog" class="form-actions">
-                        <button class="button" @click="closeModal">
-                            {{ t('folder_protection', 'Close') }}
-                        </button>
-                    </div>
-                </div>
-                </transition>
-                </div>
-            </div>
-        </div>
+					<div class="fp-folder__actions">
+						<NcButton
+							:id="`fp-edit-${row.folder.id}`"
+							variant="tertiary"
+							:aria-label="row.editLabel"
+							:title="t('folder_protection', 'Edit reason')"
+							@click="startEdit(row.folder)">
+							<template #icon>
+								<NcIconSvgWrapper :path="mdiPencilOutline" :size="20" />
+							</template>
+						</NcButton>
+						<NcButton
+							variant="tertiary"
+							:aria-label="row.removeLabel"
+							:title="t('folder_protection', 'Remove protection')"
+							@click="removingRow = row">
+							<template #icon>
+								<NcIconSvgWrapper :path="mdiLockOpenVariantOutline" :size="20" />
+							</template>
+						</NcButton>
+					</div>
+				</li>
+			</ul>
+		</section>
 
-        <!-- Confirm dialog -->
-        <div v-if="confirmDialog.show" class="modal-overlay confirm-overlay" @click.self="cancelConfirm">
-            <div class="modal-content confirm-dialog">
-                <h3>{{ confirmDialog.title }}</h3>
-                <p class="confirm-message">{{ confirmDialog.message }}</p>
-                <div class="form-actions">
-                    <button class="button" @click="cancelConfirm">
-                        {{ t('folder_protection', 'Cancel') }}
-                    </button>
-                    <button class="button primary confirm-danger" @click="doConfirm">
-                        {{ t('folder_protection', 'Remove') }}
-                    </button>
-                </div>
-            </div>
-        </div>
-    </div>
+		<!-- Tab: settings -->
+		<section
+			v-show="currentTab === 'settings'"
+			id="fp-panel-settings"
+			role="tabpanel"
+			aria-labelledby="fp-tab-settings"
+			class="fp-panel">
+			<DisplaySettings />
+			<GuardSettings :settings="guardSettings" @saved="guardSettings = $event" />
+		</section>
+
+		<AddProtectionModal
+			v-if="showAddModal"
+			@changed="loadFolders"
+			@close="showAddModal = false" />
+
+		<RemoveProtectionDialog
+			v-if="removingRow"
+			:name="removingRow.name"
+			:remove="removeProtection"
+			@close="onRemoveDialogClosed" />
+	</div>
 </template>
 
 <script>
+import { mdiFolderLockOutline, mdiLockOpenVariantOutline, mdiMagnify, mdiPencilOutline, mdiPlus } from '@mdi/js'
 import axios from '@nextcloud/axios'
+import { showError, showSuccess } from '@nextcloud/dialogs'
 import { generateUrl } from '@nextcloud/router'
-import { showSuccess, showError } from '@nextcloud/dialogs'
-import { translate } from '@nextcloud/l10n'
-import FolderPicker from './FolderPicker.vue'
-import { LOCK_SVG } from '../lock-icon.js'
+import NcButton from '@nextcloud/vue/components/NcButton'
+import NcEmptyContent from '@nextcloud/vue/components/NcEmptyContent'
+import NcIconSvgWrapper from '@nextcloud/vue/components/NcIconSvgWrapper'
+import NcLoadingIcon from '@nextcloud/vue/components/NcLoadingIcon'
+import NcTextArea from '@nextcloud/vue/components/NcTextArea'
+import NcTextField from '@nextcloud/vue/components/NcTextField'
+import AddProtectionModal from './AddProtectionModal.vue'
+import DisplaySettings from './DisplaySettings.vue'
+import FpTabs from './FpTabs.vue'
+import GuardSettings from './GuardSettings.vue'
+import PausedDeletionsBanner from './PausedDeletionsBanner.vue'
+import ProtectedFolderIcon from './ProtectedFolderIcon.vue'
+import RemoveProtectionDialog from './RemoveProtectionDialog.vue'
+import { formatDateTime, n, protectionErrorMessage, t } from '../l10n.js'
+
+// Page tabs, in display order. The active one is kept in the URL hash (#folders,
+// #settings): slash-free on purpose, Nextcloud settings pages revert "#/..." hashes.
+const TABS = ['folders', 'settings']
+const DEFAULT_TAB = 'folders'
+
+// Team folders are stored as /__groupfolders/<id>, optionally with a subfolder.
+const GROUP_FOLDER_PATH = /^\/__groupfolders\/\d+(\/.*)?$/
+
+/**
+ * The tab named by the URL hash, or the default one when the hash is not a tab.
+ *
+ * @return {string}
+ */
+function tabFromHash() {
+	const id = window.location.hash.replace(/^#/, '')
+	return TABS.includes(id) ? id : DEFAULT_TAB
+}
+
+/**
+ * Lower case without accents, so that "acao" finds "Ação".
+ *
+ * @param {string|null} text the text to normalize
+ * @return {string}
+ */
+function normalize(text) {
+	return (text || '').normalize('NFD').replace(/[̀-ͯ]/g, '').toLocaleLowerCase()
+}
+
+/**
+ * Name shown on a card: the Team folder name for a Team folder root, else the last
+ * path segment.
+ *
+ * @param {object} folder a folder from GET /api/list
+ * @return {string}
+ */
+function folderName(folder) {
+	const match = folder.path.match(GROUP_FOLDER_PATH)
+	if (match && !match[1]) {
+		return folder.mountPoint || folder.path
+	}
+	const segments = folder.path.split('/').filter(Boolean)
+	return segments[segments.length - 1] || folder.path
+}
+
+/**
+ * "Protected by X on <date>", with whatever of the two is known.
+ *
+ * @param {object} folder a folder from GET /api/list
+ * @return {string}
+ */
+function createdLabel(folder) {
+	const date = folder.created_at ? formatDateTime(folder.created_at) : null
+	if (folder.created_by && date) {
+		return t('folder_protection', 'Protected by {user} on {date}', { user: folder.created_by, date })
+	}
+	if (date) {
+		return t('folder_protection', 'Protected on {date}', { date })
+	}
+	if (folder.created_by) {
+		return t('folder_protection', 'Protected by {user}', { user: folder.created_by })
+	}
+	return ''
+}
 
 export default {
-    name: 'AdminApp',
-    components: { FolderPicker },
+	name: 'AdminApp',
 
-    data() {
-        return {
-            folders: [],
-            loading: true,
-            lockIconSvg: LOCK_SVG,
-            showLocks: localStorage.getItem('fp_show_locks') !== 'false',
-            showAddModal: false,
-            submitting: false,
-            error: null,
-            newFolder: { folderName: '', reason: '' },
+	components: {
+		AddProtectionModal,
+		DisplaySettings,
+		FpTabs,
+		GuardSettings,
+		NcButton,
+		NcEmptyContent,
+		NcIconSvgWrapper,
+		NcLoadingIcon,
+		NcTextArea,
+		NcTextField,
+		PausedDeletionsBanner,
+		ProtectedFolderIcon,
+		RemoveProtectionDialog,
+	},
 
-            // Folder picker
-            pickerMode: false,
+	setup() {
+		return { mdiFolderLockOutline, mdiLockOpenVariantOutline, mdiMagnify, mdiPencilOutline, mdiPlus }
+	},
 
-            // Group folders
-            groupFolders: [],
-            groupFoldersAvailable: false,
-            loadingGroupFolders: false,
-            activeTab: 'groupfolders',
+	data() {
+		return {
+			currentTab: tabFromHash(),
+			search: '',
 
-            // Reason dialog
-            pendingGroupFolder: null,
-            pendingReason: '',
-            showReasonDialog: false,
+			folders: [],
+			loading: true,
 
-            // Confirm dialog
-            confirmDialog: { show: false, title: '', message: '', onConfirm: null },
+			// Mass deletion guard (GET /api/guard): settings for the Settings tab, active
+			// trips for the banner above the tabs.
+			guardSettings: null,
+			guardTrips: [],
 
-            // Inline reason edit
-            editingFolderId: null,
-            editingReason: '',
-            savingEdit: false,
+			showAddModal: false,
+			removingRow: null,
 
-            // Existence check
-            existsChecking: false,
-            existsResult: null,  // null=unchecked, true=exists, false=not found, 'file'=is a file
-            existsDebounce: null,
-        }
-    },
+			// Inline reason edit
+			editingFolderId: null,
+			editingReason: '',
+			savingEdit: false,
+		}
+	},
 
-    mounted() {
-        this.loadFolders()
-    },
+	computed: {
+		tabs() {
+			return [
+				{ id: 'folders', label: t('folder_protection', 'Protected folders'), count: this.loading ? null : this.folders.length },
+				{ id: 'settings', label: t('folder_protection', 'Settings') },
+			]
+		},
 
-    watch: {
-        'newFolder.folderName'(val) {
-            this.existsResult = null
-            clearTimeout(this.existsDebounce)
-            if (!val || !val.trim()) return
-            this.existsDebounce = setTimeout(() => this.checkFolderExists(), 500)
-        },
-    },
+		rows() {
+			return this.folders.map((folder) => {
+				const name = folderName(folder)
+				return {
+					folder,
+					name,
+					isGroupFolder: GROUP_FOLDER_PATH.test(folder.path),
+					created: createdLabel(folder),
+					editLabel: t('folder_protection', 'Edit reason for "{name}"', { name }),
+					removeLabel: t('folder_protection', 'Remove protection from "{name}"', { name }),
+				}
+			})
+		},
 
-    computed: {
-        matchingGroupFolder() {
-            if (!this.groupFoldersAvailable || !this.newFolder.folderName) return null
-            // Match only if the full path IS a group folder root, not a subfolder within one
-            const folderName = this.newFolder.folderName.trim().replace(/^\/+|\/+$/g, '')
-            return this.groupFolders.find(gf => gf.mountPoint === folderName) || null
-        },
-        canSubmit() {
-            if (this.submitting) return false
-            if (!!this.matchingGroupFolder) return false
-            // Block if checked and doesn't exist (null = still checking or not yet checked → allow)
-            if (this.existsResult === false || this.existsResult === 'file') return false
-            return true
-        },
-    },
+		filteredRows() {
+			const query = normalize(this.search.trim())
+			if (query === '') {
+				return this.rows
+			}
+			return this.rows.filter(({ folder, name }) => [name, folder.path, folder.mountPoint, folder.reason]
+				.some((text) => normalize(text).includes(query)))
+		},
 
-    methods: {
-        onToggleLocks() {
-            localStorage.setItem('fp_show_locks', this.showLocks)
-            window.FolderProtectionUI?.setLocksVisible(this.showLocks)
-        },
+		/** Read out by screen readers while a search is active. */
+		searchStatus() {
+			if (this.loading || this.search.trim() === '') {
+				return ''
+			}
+			return n('folder_protection', '%n protected folder found', '%n protected folders found', this.filteredRows.length)
+		},
+	},
 
-        async loadFolders() {
-            this.loading = true
-            try {
-                const response = await axios.get(generateUrl('/apps/folder_protection/api/list'))
-                if (response.data.success) {
-                    this.folders = response.data.folders
-                }
-            } catch (error) {
-                console.error('Error loading folders:', error)
-                showError(this.t('folder_protection', 'Failed to load protected folders'))
-            } finally {
-                this.loading = false
-            }
-        },
+	mounted() {
+		window.addEventListener('hashchange', this.onHashChange)
+		this.loadFolders()
+		this.loadGuard()
+	},
 
-        async checkFolderExists() {
-            const name = this.newFolder.folderName.trim()
-            if (!name) { this.existsResult = null; return }
-            const fullPath = '/files/' + name.replace(/^\/+/, '')
-            this.existsChecking = true
-            try {
-                const response = await axios.get(generateUrl('/apps/folder_protection/api/exists'), {
-                    params: { path: fullPath }
-                })
-                const { exists, isFile } = response.data
-                if (exists === null) {
-                    this.existsResult = null  // couldn't determine — don't block
-                } else if (exists && isFile) {
-                    this.existsResult = 'file'
-                } else {
-                    this.existsResult = exists ? true : false
-                }
-            } catch {
-                this.existsResult = null  // on error, don't block
-            } finally {
-                this.existsChecking = false
-            }
-        },
+	beforeDestroy() {
+		window.removeEventListener('hashchange', this.onHashChange)
+	},
 
-        async openAddModal() {
-            this.showAddModal = true
-            this.error = null
-            this.newFolder = { folderName: '', reason: '' }
-            this.existsResult = null
-            this.activeTab = 'groupfolders'  // Resetar para o tab por defeito ao reabrir
-            await this.loadGroupFolders()
-        },
+	methods: {
+		t,
 
-        closeModal() {
-            this.showAddModal = false
-            this.showReasonDialog = false
-            this.pickerMode = false
-            this.pendingGroupFolder = null
-            this.pendingReason = ''
-            this.error = null
-        },
+		// ---------------------------------------------------------------------
+		// Tabs
+		// ---------------------------------------------------------------------
 
-        async onPickerDone({ paths, reason }) {
-            this.submitting = true
-            try {
-                for (const path of paths) {
-                    await axios.post(generateUrl('/apps/folder_protection/api/protect'), {
-                        path,
-                        reason,
-                        userId: OC.currentUser,
-                    })
-                }
-                showSuccess(this.t('folder_protection', 'Protection added'))
-                this.closeModal()
-                await this.loadFolders()
-            } catch (e) {
-                showError(this.t('folder_protection', 'Error adding protection'))
-            } finally {
-                this.submitting = false
-            }
-        },
+		selectTab(id) {
+			this.currentTab = id
+			if (window.location.hash !== `#${id}`) {
+				// New history entry, so back/forward move between tabs (see onHashChange).
+				window.location.hash = id
+			}
+		},
 
-        async loadGroupFolders() {
-            this.loadingGroupFolders = true
-            try {
-                const response = await axios.get(generateUrl('/apps/folder_protection/api/groupfolders'))
-                this.groupFoldersAvailable = response.data.available
-                this.groupFolders = response.data.folders || []
-                // Se não disponível, vai directo para custom
-                if (!this.groupFoldersAvailable) {
-                    this.activeTab = 'custom'
-                }
-            } catch (error) {
-                console.error('Error loading group folders:', error)
-                this.groupFoldersAvailable = false
-                this.activeTab = 'custom'
-            } finally {
-                this.loadingGroupFolders = false
-            }
-        },
+		onHashChange() {
+			this.currentTab = tabFromHash()
+		},
 
-        openReasonDialog(groupFolder) {
-            this.pendingGroupFolder = groupFolder
-            this.pendingReason = ''
-            this.showReasonDialog = true
-        },
+		// ---------------------------------------------------------------------
+		// Loading
+		// ---------------------------------------------------------------------
 
-        cancelReasonDialog() {
-            this.showReasonDialog = false
-            this.pendingGroupFolder = null
-            this.pendingReason = ''
-        },
+		async loadFolders() {
+			this.loading = this.folders.length === 0
+			try {
+				const response = await axios.get(generateUrl('/apps/folder_protection/api/list'))
+				if (response.data.success) {
+					this.folders = response.data.folders
+				}
+			} catch {
+				showError(t('folder_protection', 'Failed to load protected folders'))
+			} finally {
+				this.loading = false
+			}
+		},
 
-        async confirmProtectGroupFolder() {
-            if (!this.pendingGroupFolder) return
-            this.submitting = true
-            try {
-                const response = await axios.post(
-                    generateUrl('/apps/folder_protection/api/protect'),
-                    {
-                        path: this.pendingGroupFolder.path,
-                        reason: this.pendingReason || null,
-                        userId: OC.getCurrentUser().uid,
-                    }
-                )
-                if (response.data.success) {
-                    showSuccess(this.t('folder_protection', 'Folder protected successfully'))
-                    this.cancelReasonDialog()
-                    // Actualiza ambas as listas
-                    await Promise.all([this.loadGroupFolders(), this.loadFolders()])
-                } else {
-                    showError(response.data.message)
-                }
-            } catch (error) {
-                console.error('Error protecting group folder:', error)
-                showError(error.response?.data?.message || this.t('folder_protection', 'Failed to protect folder'))
-            } finally {
-                this.submitting = false
-            }
-        },
+		/**
+		 * @param {boolean} tripsOnly keep the settings as they are (after a release)
+		 */
+		async loadGuard(tripsOnly = false) {
+			try {
+				const { data } = await axios.get(generateUrl('/apps/folder_protection/api/guard'))
+				if (!tripsOnly) {
+					this.guardSettings = data.settings
+				}
+				this.guardTrips = data.trips
+			} catch {
+				showError(t('folder_protection', 'Failed to load the mass deletion guard'))
+			}
+		},
 
-        unprotectGroupFolder(groupFolder) {
-            this.askConfirm(
-                this.t('folder_protection', 'Remove Protection'),
-                this.t('folder_protection', 'Remove protection from "{name}"?', { name: groupFolder.mountPoint }),
-                () => this.doUnprotectGroupFolder(groupFolder)
-            )
-        },
+		async onReleased() {
+			await this.loadGuard(true)
+			await this.$nextTick()
+			// The button that was clicked is gone: move focus to the next one, or to the tabs.
+			if (!this.$refs.banner.focusFirst()) {
+				this.$refs.tabs.focus(this.currentTab)
+			}
+		},
 
-        async doUnprotectGroupFolder(groupFolder) {
-            try {
-                const response = await axios.post(
-                    generateUrl('/apps/folder_protection/api/unprotect'),
-                    { id: groupFolder.protectionId }
-                )
-                if (response.data.success) {
-                    showSuccess(this.t('folder_protection', 'Protection removed successfully'))
-                    await Promise.all([this.loadGroupFolders(), this.loadFolders()])
-                } else {
-                    showError(response.data.message)
-                }
-            } catch (error) {
-                console.error('Error removing protection:', error)
-                showError(this.t('folder_protection', 'Failed to remove protection'))
-            }
-        },
+		// ---------------------------------------------------------------------
+		// Search
+		// ---------------------------------------------------------------------
 
-        async addProtection() {
-            this.submitting = true
-            this.error = null
-            const fullPath = '/files/' + this.newFolder.folderName.replace(/^\/+/, '')
-            try {
-                const response = await axios.post(
-                    generateUrl('/apps/folder_protection/api/protect'),
-                    {
-                        path: fullPath,
-                        reason: this.newFolder.reason,
-                        userId: OC.getCurrentUser().uid,
-                    }
-                )
-                if (response.data.success) {
-                    showSuccess(this.t('folder_protection', 'Folder protected successfully'))
-                    this.closeModal()
-                    await this.loadFolders()
-                } else {
-                    this.error = response.data.message
-                }
-            } catch (error) {
-                console.error('Error adding protection:', error)
-                this.error = error.response?.data?.message || this.t('folder_protection', 'Failed to protect folder')
-            } finally {
-                this.submitting = false
-            }
-        },
+		clearSearch() {
+			this.search = ''
+			this.$refs.search.focus()
+		},
 
-        startEdit(folder) {
-            this.editingFolderId = folder.id
-            this.editingReason = folder.reason || ''
-        },
+		// ---------------------------------------------------------------------
+		// Card actions
+		// ---------------------------------------------------------------------
 
-        cancelEdit() {
-            this.editingFolderId = null
-            this.editingReason = ''
-        },
+		async startEdit(folder) {
+			this.editingFolderId = folder.id
+			this.editingReason = folder.reason || ''
+			await this.$nextTick()
+			this.$refs.reasonInput?.[0]?.focus()
+		},
 
-        async saveEdit(folder) {
-            this.savingEdit = true
-            try {
-                const response = await axios.post(
-                    generateUrl('/apps/folder_protection/api/update-reason'),
-                    { id: folder.id, reason: this.editingReason || null }
-                )
-                if (response.data.success) {
-                    showSuccess(this.t('folder_protection', 'Reason updated successfully'))
-                    this.cancelEdit()
-                    await this.loadFolders()
-                } else {
-                    showError(response.data.message)
-                }
-            } catch (error) {
-                showError(this.t('folder_protection', 'Failed to update reason'))
-            } finally {
-                this.savingEdit = false
-            }
-        },
+		async cancelEdit() {
+			const id = this.editingFolderId
+			this.editingFolderId = null
+			this.editingReason = ''
+			await this.$nextTick()
+			document.getElementById(`fp-edit-${id}`)?.focus()
+		},
 
-        askConfirm(title, message, onConfirm) {
-            this.confirmDialog = { show: true, title, message, onConfirm }
-        },
+		async saveEdit(folder) {
+			this.savingEdit = true
+			try {
+				const response = await axios.post(generateUrl('/apps/folder_protection/api/update-reason'), {
+					id: folder.id,
+					reason: this.editingReason || null,
+				})
+				if (!response.data.success) {
+					throw new Error(response.data.message)
+				}
+				showSuccess(t('folder_protection', 'Reason updated'))
+				await this.loadFolders()
+				await this.cancelEdit()
+			} catch (error) {
+				showError(protectionErrorMessage(error, t('folder_protection', 'Failed to update reason')))
+				if (error.response?.status === 404) {
+					await this.loadFolders()
+				}
+			} finally {
+				this.savingEdit = false
+			}
+		},
 
-        cancelConfirm() {
-            this.confirmDialog = { show: false, title: '', message: '', onConfirm: null }
-        },
+		/**
+		 * Callback of the remove dialog.
+		 *
+		 * @return {Promise<boolean>} whether the protection was removed
+		 */
+		async removeProtection() {
+			try {
+				const response = await axios.post(generateUrl('/apps/folder_protection/api/unprotect'), { id: this.removingRow.folder.id })
+				if (!response.data.success) {
+					throw new Error(response.data.message)
+				}
+				showSuccess(t('folder_protection', 'Protection removed'))
+				await this.loadFolders()
+				return true
+			} catch (error) {
+				showError(protectionErrorMessage(error, t('folder_protection', 'Failed to remove protection')))
+				if (error.response?.status === 404) {
+					await this.loadFolders()
+					return true
+				}
+				return false
+			}
+		},
 
-        doConfirm() {
-            const fn = this.confirmDialog.onConfirm
-            this.cancelConfirm()
-            fn && fn()
-        },
-
-        removeProtection(folder) {
-            const name = folder.mountPoint || folder.path
-            this.askConfirm(
-                this.t('folder_protection', 'Remove Protection'),
-                this.t('folder_protection', 'Remove protection from "{name}"?', { name }),
-                () => this.doRemoveProtection(folder)
-            )
-        },
-
-        async doRemoveProtection(folder) {
-            try {
-                const response = await axios.post(
-                    generateUrl('/apps/folder_protection/api/unprotect'),
-                    { id: folder.id }
-                )
-                if (response.data.success) {
-                    showSuccess(this.t('folder_protection', 'Protection removed successfully'))
-                    await this.loadFolders()
-                } else {
-                    showError(response.data.message)
-                }
-            } catch (error) {
-                console.error('Error removing protection:', error)
-                showError(this.t('folder_protection', 'Failed to remove protection'))
-            }
-        },
-
-        formatDate(timestamp) {
-            return new Date(timestamp * 1000).toLocaleString()
-        },
-
-        t(app, text, vars = {}) {
-            return translate(app, text, vars)
-        },
-    },
+		onRemoveDialogClosed(removed) {
+			this.removingRow = null
+			if (removed) {
+				// The card is gone; the search field is the nearest stable place for focus.
+				this.$nextTick(() => this.$refs.search.focus())
+			}
+		},
+	},
 }
 </script>
 
 <style scoped>
-.folder-protection-admin {
-    max-width: 900px;
+.fp-admin {
+	/* Every control on this page is at least 44px high (Nextcloud's default is 34px). */
+	--default-clickable-area: 44px;
+	/* NcInputField keeps 2px around the input for its focus ring: 48px gives a 44px field. */
+	--fp-input-clickable-area: 48px;
+	display: flex;
+	flex-direction: column;
+	gap: calc(var(--default-grid-baseline) * 4);
+	max-width: 900px;
 }
 
-.add-protection-section {
-    margin-bottom: 16px;
+.fp-panel {
+	display: flex;
+	flex-direction: column;
+	gap: calc(var(--default-grid-baseline) * 4);
 }
 
-.display-settings {
-    margin-bottom: 24px;
-    padding: 12px 16px;
-    background: var(--color-background-hover);
-    border-radius: var(--border-radius-large);
+/* Protected folders tab */
+.fp-toolbar {
+	display: flex;
+	align-items: flex-end;
+	gap: calc(var(--default-grid-baseline) * 3);
 }
 
-.lock-toggle-label {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    cursor: pointer;
-    font-size: 14px;
-    user-select: none;
+.fp-toolbar__search {
+	--default-clickable-area: var(--fp-input-clickable-area);
+	flex: 1;
+	min-width: 0;
 }
 
-.loading-container {
-    text-align: center;
-    padding: 40px;
-    color: var(--color-text-maxcontrast);
+/* The field's box ends 2px above its wrapper (focus ring room): line the button up with it. */
+.fp-toolbar > .button-vue {
+	margin-bottom: 2px;
 }
 
-.protected-folders-list h3 {
-    margin-bottom: 15px;
+.fp-loading {
+	margin: calc(var(--default-grid-baseline) * 10) 0;
 }
 
-.folder-item {
-    display: flex;
-    align-items: center;
-    padding: 15px;
-    margin-bottom: 10px;
-    background: var(--color-background-hover);
-    border-radius: var(--border-radius-large);
+.fp-folders {
+	display: flex;
+	flex-direction: column;
+	gap: calc(var(--default-grid-baseline) * 2);
 }
 
-.folder-icon {
-    position: relative;
-    width: 44px;
-    height: 44px;
-    margin-right: 12px;
-    flex-shrink: 0;
+.fp-folder {
+	display: flex;
+	align-items: flex-start;
+	gap: calc(var(--default-grid-baseline) * 3);
+	padding: calc(var(--default-grid-baseline) * 3) calc(var(--default-grid-baseline) * 4);
+	border-radius: var(--border-radius-large);
+	background: var(--color-background-hover);
 }
 
-.folder-img {
-    display: block;
-    width: 44px;
-    height: 44px;
-    background-size: 44px 44px;
-    background-repeat: no-repeat;
-    background-position: center;
+.fp-folder__body {
+	display: flex;
+	flex: 1;
+	flex-direction: column;
+	gap: 2px;
+	min-width: 0;
 }
 
-.group-badge {
-    position: absolute;
-    top: 2px;
-    right: 0;
-    font-size: 13px;
-    line-height: 1;
-    filter: drop-shadow(0 0 2px var(--color-main-background));
+.fp-folder__title {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: calc(var(--default-grid-baseline) * 2);
 }
 
-.lock-overlay {
-    position: absolute;
-    bottom: 4px;
-    right: 0;
-    width: 14px;
-    height: 14px;
-    color: var(--color-text-maxcontrast);
-    filter: drop-shadow(0 0 2px var(--color-main-background));
+.fp-folder__name {
+	font-weight: bold;
+	overflow-wrap: anywhere;
 }
 
-.lock-overlay svg {
-    width: 100%;
-    height: 100%;
-    display: block;
+.fp-folder__badge {
+	padding: 0 calc(var(--default-grid-baseline) * 2);
+	border-radius: var(--border-radius-pill);
+	background: var(--color-primary-element-light);
+	color: var(--color-primary-element-light-text);
+	font-size: var(--font-size-small, 13px);
+	line-height: 1.6;
 }
 
-/* Same icon inlined next to text — the "show lock icons" toggle label and
-   the group-folder "Protected" badge. Inherits currentColor on purpose: grey
-   in the toggle label, the badge's own green inside .badge-protected. */
-.lock-icon-inline {
-    display: inline-flex;
-    width: 14px;
-    height: 14px;
-    vertical-align: text-bottom;
+.fp-folder__reason {
+	margin: 0;
+	white-space: pre-line;
+	color: var(--color-main-text);
+	overflow-wrap: anywhere;
 }
 
-.lock-icon-inline svg {
-    width: 100%;
-    height: 100%;
+.fp-folder__meta {
+	margin: 0;
+	color: var(--color-text-maxcontrast);
+	font-size: var(--font-size-small, 13px);
+	overflow-wrap: anywhere;
 }
 
-.folder-details {
-    flex: 1;
+.fp-folder__path {
+	font-family: var(--font-face-monospace, monospace);
 }
 
-.folder-path {
-    font-weight: bold;
-    margin-bottom: 5px;
+.fp-folder__actions {
+	display: flex;
+	flex-shrink: 0;
+	gap: var(--default-grid-baseline);
 }
 
-.folder-mount {
-    display: block;
-    font-weight: var(--font-weight-bold);
+.fp-folder__edit {
+	display: flex;
+	flex-direction: column;
+	gap: calc(var(--default-grid-baseline) * 2);
+	margin: var(--default-grid-baseline) 0;
 }
-.folder-internal {
-    display: flex;
-    align-items: center;
-    gap: 4px;
-    margin-top: 2px;
-}
-
-.internal-label {
-    font-size: 11px;
-    color: var(--color-text-maxcontrast);
-    white-space: nowrap;
-}
-
-.internal-path {
-    font-size: 11px;
-    font-family: monospace;
-    color: var(--color-text-maxcontrast);
-    background: var(--color-background-dark, rgba(0, 0, 0, 0.08));
-    padding: 1px 5px;
-    border-radius: 3px;
-}
-
-.folder-meta {
-    font-size: 12px;
-    color: var(--color-text-maxcontrast);
-}
-
-.folder-reason {
-    margin-top: 5px;
-    font-size: 13px;
-    color: var(--color-text-maxcontrast);
-}
-
-.reason-label {
-    font-weight: bold;
-    margin-right: 4px;
-}
-
-.folder-actions button {
-    opacity: 0.7;
-}
-
-.folder-actions button:hover {
-    opacity: 1;
-}
-
-.empty-content {
-    text-align: center;
-    padding: 60px 20px;
-    color: var(--color-text-maxcontrast);
-}
-
-.empty-content .icon-folder {
-    font-size: 64px;
-    opacity: 0.3;
-}
-
-/* Modal */
-.modal-overlay {
-    position: fixed;
-    top: 0;
-    left: 0;
-    right: 0;
-    bottom: 0;
-    background: rgba(0, 0, 0, 0.5);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    z-index: 10000;
-}
-
-.modal-content {
-    background: var(--color-main-background);
-    padding: 30px;
-    border-radius: var(--border-radius-large);
-    max-width: 560px;
-    width: 90%;
-    min-height: 560px;
-    max-height: 90vh;
-    overflow-y: auto;
-    position: relative;
-    display: flex;
-    flex-direction: column;
-}
-
-/* Tabs */
-.tabs {
-    display: flex;
-    border-bottom: 2px solid var(--color-border);
-    margin-bottom: 20px;
-}
-
-.tab-btn {
-    background: none;
-    border: none;
-    padding: 8px 18px;
-    cursor: pointer;
-    font-size: 14px;
-    color: var(--color-text-maxcontrast);
-    border-bottom: 2px solid transparent;
-    margin-bottom: -2px;
-}
-
-.tab-btn.active {
-    color: var(--color-main-text);
-    border-bottom-color: var(--color-primary);
-    font-weight: bold;
-}
-
-/* Group folders list */
-.group-folders-list {
-    max-height: 360px;
-    overflow-y: auto;
-}
-
-.gf-item {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    padding: 12px 10px;
-    border-bottom: 1px solid var(--color-border);
-}
-
-.gf-item:last-child {
-    border-bottom: none;
-}
-
-.gf-info {
-    flex: 1;
-}
-
-.gf-name {
-    font-weight: bold;
-    font-size: 15px;
-}
-
-.gf-path {
-    font-size: 12px;
-    color: var(--color-text-maxcontrast);
-    font-family: monospace;
-}
-
-.gf-reason {
-    font-size: 12px;
-    font-style: italic;
-    color: var(--color-text-lighter);
-    margin-top: 2px;
-}
-
-.gf-actions {
-    display: flex;
-    align-items: center;
-    gap: 8px;
-    flex-shrink: 0;
-    margin-left: 12px;
-}
-
-.badge-protected {
-    display: inline-flex;
-    align-items: center;
-    gap: 4px;
-    font-size: 12px;
-    color: var(--color-success, #46ba61);
-    white-space: nowrap;
-}
-
-/* Reason dialog (overlay fixo sobre o modal) */
-.reason-dialog-overlay {
-    position: fixed;
-    inset: 0;
-    background: rgba(0, 0, 0, 0.45);
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    z-index: 10010;
-}
-
-.reason-dialog {
-    background: var(--color-main-background);
-    padding: 24px;
-    border-radius: var(--border-radius-large);
-    width: 90%;
-    max-width: 400px;
-    box-shadow: 0 4px 24px rgba(0,0,0,0.25);
-}
-
-.reason-dialog h4 {
-    margin: 0 0 16px;
-}
-
-/* Form */
-.form-group {
-    margin-bottom: 20px;
-}
-
-.form-group label {
-    display: block;
-    margin-bottom: 5px;
-    font-weight: bold;
-}
-
-.form-group input,
-.form-group textarea {
-    width: 100%;
-    padding: 10px;
-    border: 1px solid var(--color-border);
-    border-radius: var(--border-radius);
-    box-sizing: border-box;
-}
-
-.form-actions {
-    display: flex;
-    gap: 10px;
-    justify-content: flex-end;
-    margin-top: 20px;
-}
-
-.error-message {
-    margin-top: 15px;
-    padding: 10px;
-    background: var(--color-error);
-    color: white;
-    border-radius: var(--border-radius);
-}
-
-.form-error {
-    margin-top: 6px;
-    padding: 6px 10px;
-    font-size: 12px;
-    background: #fde8e8;
-    color: #7a1515;
-    border-left: 3px solid #e9322d;
-    border-radius: var(--border-radius);
-    line-height: 1.4;
-}
-
-.exists-ok {
-    color: #2d7a3a;
-    margin-left: 6px;
-}
-
-.exists-checking {
-    margin-left: 6px;
-    opacity: 0.7;
-}
-
-.path-input-wrapper {
-    display: flex;
-    align-items: center;
-    border: 1px solid var(--color-border);
-    border-radius: var(--border-radius);
-    overflow: hidden;
-}
-
-.path-prefix {
-    padding: 10px 8px 10px 10px;
-    background: var(--color-background-hover);
-    color: var(--color-text-maxcontrast);
-    font-family: monospace;
-    font-size: 14px;
-    white-space: nowrap;
-    border-right: 1px solid var(--color-border);
-    user-select: none;
-}
-
-.path-input-wrapper input {
-    border: none;
-    border-radius: 0;
-    flex: 1;
-}
-
-.fp-browse-btn {
-    border: none;
-    border-left: 1px solid var(--color-border);
-    border-radius: 0;
-    padding: 0 10px;
-    height: 100%;
-    font-size: 16px;
-    cursor: pointer;
-    background: var(--color-background-hover);
-}
-
-.form-hint {
-    margin-top: 4px;
-    font-size: 12px;
-    color: var(--color-text-maxcontrast);
-    font-family: monospace;
-}
-
-.form-warning {
-    margin-top: 6px;
-    padding: 8px 10px;
-    font-size: 12px;
-    background: #fef3cd;
-    color: #6d4c00;
-    border-left: 3px solid #eca700;
-    border-radius: var(--border-radius);
-    line-height: 1.4;
-}
-
-.badge-partial {
-    font-size: 12px;
-    color: var(--color-warning, #eca700);
-    white-space: nowrap;
-    cursor: help;
-}
-
-.settings-title {
-    margin-bottom: 8px;
-    margin-top: 0;
-}
-
-.confirm-overlay {
-    z-index: 10001;
-}
-
-.confirm-dialog {
-    max-width: 400px !important;
-}
-
-.confirm-message {
-    color: var(--color-text-maxcontrast);
-    margin-bottom: 4px;
-}
-
-.confirm-danger {
-    background-color: var(--color-error, #e9322d) !important;
-    border-color: var(--color-error, #e9322d) !important;
-    color: #fff !important;
-}
-
-.fp-modal-body {
-    position: relative;
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-    min-height: 0;
-}
-
-.fp-picker-panel,
-.fp-form-panel {
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-    min-height: 0;
-}
-
-.fp-tab-content {
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-    min-height: 0;
-}
-
-.fp-tab-content > form {
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-}
-
-.fp-tab-content > form > .form-actions,
-.fp-form-panel > .form-actions {
-    margin-top: auto;
-    padding-top: 12px;
-}
-
-.fp-switch-enter-active,
-.fp-switch-leave-active {
-    transition: opacity 0.18s ease;
-}
-.fp-switch-leave-active {
-    position: absolute;
-    inset: 0;
-}
-.fp-switch-enter-from,
-.fp-switch-leave-to {
-    opacity: 0;
-}
-
-.folder-edit {
-    margin-top: 8px;
-}
 
-.reason-textarea {
-    width: 100%;
-    padding: 6px 8px;
-    border: 1px solid var(--color-border);
-    border-radius: var(--border-radius);
-    box-sizing: border-box;
-    resize: vertical;
-    font-size: 13px;
+.fp-folder__edit-actions {
+	display: flex;
+	gap: calc(var(--default-grid-baseline) * 2);
 }
 
-.edit-actions {
-    display: flex;
-    gap: 8px;
-    margin-top: 6px;
+@media (max-width: 600px) {
+	.fp-toolbar {
+		flex-direction: column;
+		align-items: stretch;
+	}
 }
 </style>

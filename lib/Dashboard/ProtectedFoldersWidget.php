@@ -28,7 +28,7 @@ class ProtectedFoldersWidget implements IAPIWidget {
     }
 
     public function getTitle(): string {
-        return $this->l10n->t('Protected Folders');
+        return $this->l10n->t('Protected folders');
     }
 
     public function getOrder(): int {

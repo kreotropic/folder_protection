@@ -5,6 +5,7 @@ namespace OCA\FolderProtection\DAV;
 
 use OCA\DAV\Connector\Sabre\Node;
 use OCA\FolderProtection\ProtectionChecker;
+use OCP\IL10N;
 use Sabre\DAV\Server;
 use Sabre\DAV\ServerPlugin;
 use Sabre\DAV\PropFind;
@@ -31,14 +32,17 @@ class LockPlugin extends ServerPlugin {
 
     private ProtectionChecker $protectionChecker;
     private LoggerInterface $logger;
+    private IL10N $l10n;
     private ?Server $server = null;
 
     public function __construct(
         ProtectionChecker $protectionChecker,
-        LoggerInterface $logger
+        LoggerInterface $logger,
+        IL10N $l10n
     ) {
         $this->protectionChecker = $protectionChecker;
         $this->logger = $logger;
+        $this->l10n = $l10n;
     }
 
     public function initialize(Server $server): void {
@@ -62,17 +66,17 @@ class LockPlugin extends ServerPlugin {
             foreach ($this->getInternalPathCandidates($uri) as $path) {
                 if ($this->protectionChecker->isProtected($path)) {
                     $info   = $this->protectionChecker->getProtectionInfo($path);
-                    $reason = $info['reason'] ?? 'Protected by server policy';
+                    $reason = !empty($info['reason']) ? (string)$info['reason'] : $this->l10n->t('Protected by server policy');
                     $this->logger->warning("FolderProtection Lock: Blocking LOCK attempt on protected: $path");
                     $this->setResponseHeaders('lock', $reason);
-                    throw new \Sabre\DAV\Exception\Forbidden(sprintf('🛡️ FOLDER PROTECTED: %s', $reason));
+                    throw new \Sabre\DAV\Exception\Forbidden($this->l10n->t('The folder "%1$s" is protected: %2$s', [basename($uri), $reason]));
                 }
             }
         } catch (\Sabre\DAV\Exception $e) {
             throw $e;
         } catch (\Throwable $e) {
             $this->logger->error('FolderProtection Lock: Error in beforeLock', ['error' => $e->getMessage()]);
-            throw new \Sabre\DAV\Exception\InternalServerError('Protection check failed');
+            throw new \Sabre\DAV\Exception\InternalServerError($this->l10n->t('The protection check failed.'));
         }
     }
 
@@ -81,14 +85,14 @@ class LockPlugin extends ServerPlugin {
             foreach ($this->getInternalPathCandidates($uri) as $path) {
                 if ($this->protectionChecker->isProtected($path)) {
                     $this->logger->warning("FolderProtection Lock: Blocking UNLOCK attempt on protected: $path");
-                    throw new \Sabre\DAV\Exception\Forbidden('Cannot unlock protected folders. They are locked by the system.');
+                    throw new \Sabre\DAV\Exception\Forbidden($this->l10n->t('Protected folders cannot be unlocked: the server keeps them locked.'));
                 }
             }
         } catch (\Sabre\DAV\Exception $e) {
             throw $e;
         } catch (\Throwable $e) {
             $this->logger->error('FolderProtection Lock: Error in beforeUnlock', ['error' => $e->getMessage()]);
-            throw new \Sabre\DAV\Exception\InternalServerError('Protection check failed');
+            throw new \Sabre\DAV\Exception\InternalServerError($this->l10n->t('The protection check failed.'));
         }
     }
 

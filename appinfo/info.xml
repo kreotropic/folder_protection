@@ -34,7 +34,7 @@ Moving or deleting a folder with hundreds of gigabytes can keep a Nextcloud serv
 Protection is checked at two layers (WebDAV and storage). A distributed cache (Redis or Memcached) is recommended: without it, protections added with occ can take up to five minutes to apply.
 
 Available in English, Portuguese, German, Spanish and French.]]></description>
-    <version>2.5.2</version>
+    <version>2.6.0</version>
     <licence>agpl</licence>
     <author mail="rsfneg@gmail.com">Ricardo Ferreira</author>
     <namespace>FolderProtection</namespace>
@@ -66,6 +66,10 @@ Available in English, Portuguese, German, Spanish and French.]]></description>
         <php min-version="8.3"/>
         <nextcloud min-version="33" max-version="35"/>
     </dependencies>
+
+    <background-jobs>
+        <job>OCA\FolderProtection\BackgroundJob\EndExpiredGuardTrips</job>
+    </background-jobs>
 
     <commands>
         <command>OCA\FolderProtection\Command\ListProtected</command>

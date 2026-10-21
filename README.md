@@ -11,13 +11,14 @@ When users move 300GB+ folders, Nextcloud servers can crash or become unresponsi
 - Block delete, move, and copy of protected folders — protecting a subfolder also implicitly protects all its parent folders
 - Two-layer protection (WebDAV + Storage layer)
 - External storage support (SMB, S3, local mount, WebDAV, etc.)
-- Group Folder support (protect any group folder from the admin panel without being a member)
+- Team folder support (protect any team folder from the admin panel without being a member)
 - Distributed cache support (Redis/Memcached) for performance
 - OCC commands for CLI management
 - Web admin interface with tree-based folder picker (multi-select, expand/collapse)
 - Dashboard widget listing all protected folders
 - Track who protected each folder and why — editable inline at any time
 - Desktop client aware: protected folders have the `D` (delete) permission removed so the desktop sync client never attempts deletion. Move operations are blocked with a descriptive 403 error, shown in the "Not Synced" activity panel
+- Mass deletion guard: content inside a protected folder stays deletable, but a user who deletes too much of it in a short time (configurable number of items and/or size within a number of minutes) is stopped, their desktop client restores what was removed locally, and they can restore the deleted items from a notification
 
 ## Installation
 
@@ -51,7 +52,7 @@ php occ folder-protection:list
 # Protect a folder
 php occ folder-protection:protect "/files/important" --reason="Critical data"
 
-# Protect a group folder (use the numeric ID shown in the admin panel)
+# Protect a team folder (use the numeric ID shown in the admin panel)
 php occ folder-protection:protect "/__groupfolders/1" --reason="Shared data"
 
 # Remove protection by ID (use list to find the ID)
@@ -64,8 +65,8 @@ php occ folder-protection:check "/files/important"
 php occ folder-protection:clear-notifications
 ```
 
-### Group Folders
-If the [Group Folders](https://github.com/nextcloud/groupfolders) app is installed, the admin panel shows a **Group Folders** tab where you can protect any group folder without being a member of the group.
+### Team folders
+If the [Team folders](https://github.com/nextcloud/groupfolders) app (formerly Group folders) is installed, the "Add folder protection" dialog shows a **Team folders** tab where you can protect any team folder without being a member of it.
 
 ### External Storage
 Folders inside external storage mounts (SMB, S3, local mount, WebDAV, etc.) are fully supported. Protect the mount path as it appears in the user's files, e.g. `/files/myexternal`.
@@ -76,11 +77,13 @@ Folders inside external storage mounts (SMB, S3, local mount, WebDAV, etc.) are 
 
 - **"Copy" button hidden in bulk selection** when any protected folder is included, even alongside non-protected ones. Copying a protected folder is blocked server-side anyway; hiding the button avoids a confusing error. To copy non-protected items, deselect any protected folders first.
 
-- **Deletion is always reverted automatically.** The server rejects DELETE and the folder reappears on the next sync. For regular protected folders the desktop client also suppresses the delete attempt entirely (no `D` permission). For Group Folders the folder is re-mounted from the database regardless.
+- **Deletion is always reverted automatically.** The server rejects DELETE and the folder reappears on the next sync. For regular protected folders the desktop client also suppresses the delete attempt entirely (no `D` permission). For team folders the folder is re-mounted from the database regardless.
+
+- **The content of a protected folder can be deleted; only the folder itself cannot.** Protected folders are meant to be working folders. When a protected folder is deleted in Windows Explorer and it goes to the Recycle Bin, the desktop client restores it with all its content. When Explorer deletes it permanently instead (Shift+Delete, or a folder too large for the Recycle Bin), it removes the files one by one and the desktop client deletes them on the server one by one; only the folder survives. The mass deletion guard (admin settings) stops this after the configured limit, and everything deleted goes to the trash bin. The guard also covers a subfolder deleted in one go (for example sent to the Recycle Bin, which reaches the server as a single DELETE): it counts everything inside it and refuses the deletion before anything is deleted when that goes over a limit. A single file may still cross the size limit, so large files stay deletable. The guard counts deletions made through WebDAV (desktop clients and the web interface), and only the user who was stopped can restore the items from their notification, because the trash bin restores as the logged-in user.
 
 - **Dragging a regular protected folder is blocked cleanly.** The desktop client sends a single `MOVE` request; the server rejects it and nothing is left behind.
 
-- **Dragging a protected Group Folder, or cut-and-paste of any protected folder, leaves a spurious local copy.** In these cases the client sends `MKCOL` at the destination then `DELETE` at the source. The server blocks both, but the local OS copy is already created before the server responds. The sync client marks it as a sync error and does not remove it after "Sync Now". **Workaround:** delete the spurious copy manually in Explorer or Finder — the client will send `DELETE` to the server, receive a 404, and clear the error. The original protected folder is unaffected.
+- **Dragging a protected team folder, or cut-and-paste of any protected folder, leaves a spurious local copy.** In these cases the client sends `MKCOL` at the destination then `DELETE` at the source. The server blocks both, but the local OS copy is already created before the server responds. The sync client marks it as a sync error and does not remove it after "Sync Now". **Workaround:** delete the spurious copy manually in Explorer or Finder: the client will send `DELETE` to the server, receive a 404, and clear the error. The original protected folder is unaffected.
 
 ## Translations
 
@@ -98,7 +101,7 @@ Contributions for additional languages are welcome — add a `l10n/<locale>.json
 
 - Nextcloud 33–35
 - PHP 8.3 or later
-- Redis or Memcached recommended (app works without it, using in-process cache)
+- Redis or Memcached recommended (app works without it, using in-process cache). The mass deletion guard needs a memory cache (Redis or APCu) to count deletions.
 
 ## License
 
@@ -129,7 +132,7 @@ FP_TEST_PASSWORD=your-admin-password \
 ```
 
 Integration tests are skipped automatically if `FP_TEST_PASSWORD` is not set. They
-create and clean up their own folders/protections, but expect a `team` group folder
+create and clean up their own folders/protections, but expect a team folder named `team`
 and an `exttest` external storage to exist for the group-folder/external-storage cases.
 `build/nc-instance.sh` brings up a disposable instance of each supported Nextcloud
 version with both fixtures already in place and runs the two suites against it — see
@@ -144,6 +147,7 @@ change the Vue/JS sources under `src/`:
 npm install
 npm run build      # production build
 npm run dev        # watch mode
+npm run lint       # ESLint (@nextcloud/eslint-config); needs Node 22.14 or later
 ```
 
 ## Contributing

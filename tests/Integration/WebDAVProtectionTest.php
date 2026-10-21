@@ -196,9 +196,6 @@ class WebDAVProtectionTest extends TestCase {
 
     public function testMoveInsideProtectedFolderIsAllowed(): void {
         // Renaming a file that already exists INSIDE a protected folder must still work.
-        // Important: the file must be created BEFORE the folder is protected, because
-        // protecting a folder marks it as non-creatable (getPermissions returns READ|SHARE
-        // for the folder node itself, blocking new-file creation via the parent permission check).
         $this->createFolder("/TestProt_MoveInside_{$this->runId}");
         $this->createFile("/TestProt_MoveInside_{$this->runId}/original.txt", 'content');
         $this->protectPath("/files/TestProt_MoveInside_{$this->runId}");
@@ -252,6 +249,180 @@ class WebDAVProtectionTest extends TestCase {
     // -------------------------------------------------------------------------
     // Tests — COPY
     // -------------------------------------------------------------------------
+
+    // -------------------------------------------------------------------------
+    // Tests — content of a protected folder (upload / delete into the trash bin)
+    // -------------------------------------------------------------------------
+
+    public function testUploadIntoProtectedFolderIsAllowed(): void {
+        // A PUT writes a .part file next to the target and then moves it onto the real
+        // name with moveFromStorage(); that move must count as "inside the scope".
+        $folder = "/TestProt_Upload_{$this->runId}";
+        $this->setupProtectedFolder($folder);
+
+        $response = $this->dav('PUT', "$folder/new.txt", ['Content-Type' => 'text/plain'], 'content');
+        $this->createdDavPaths[] = "$folder/new.txt";
+
+        $this->assertSame(201, $response['http_code'],
+            'Uploading a new file into a protected folder must be allowed');
+    }
+
+    public function testDeleteFileInsideProtectedFolderGoesToTrash(): void {
+        // files_trashbin "deletes" by moving the item into files_trashbin/. If that move
+        // is refused, the trash bin deletes the original permanently instead.
+        $folder = "/TestProt_TrashFile_{$this->runId}";
+        $file   = "doomed_{$this->runId}.txt";
+        $this->createFolder($folder);
+        $this->createFile("$folder/$file", 'content');
+        $this->protectPath('/files' . $folder);
+
+        $response = $this->dav('DELETE', "$folder/$file");
+
+        $this->assertSame(204, $response['http_code'],
+            'Deleting a file inside a protected folder must succeed');
+        $this->assertInTrash($file, 'The deleted file must be in the trash bin, not gone for good');
+        $this->assertFolderExists($folder, 'The protected folder itself must survive');
+    }
+
+    public function testDeleteSubfolderInsideProtectedFolderGoesToTrash(): void {
+        $folder = "/TestProt_TrashDir_{$this->runId}";
+        $sub    = "Sub_{$this->runId}";
+        $this->createFolder($folder);
+        $this->createFolder("$folder/$sub");
+        $this->createFile("$folder/$sub/inner.txt", 'content');
+        $this->protectPath('/files' . $folder);
+
+        $response = $this->dav('DELETE', "$folder/$sub");
+
+        $this->assertSame(204, $response['http_code'],
+            'Deleting a subfolder of a protected folder must succeed (not 403 after deleting it)');
+        $this->assertInTrash($sub, 'The deleted subfolder must be in the trash bin, not gone for good');
+    }
+
+    // -------------------------------------------------------------------------
+    // Tests — mass deletion guard
+    // -------------------------------------------------------------------------
+
+    public function testGuardStopsMassDeletionAndRestores(): void {
+        $folder = "/TestProt_Guard_{$this->runId}";
+        $this->createFolder($folder);
+        for ($i = 1; $i <= 5; $i++) {
+            $this->createFile("$folder/f$i.txt", "content $i");
+        }
+        $this->protectPath('/files' . $folder);
+
+        $this->withGuard(3, 0, function () use ($folder): void {
+            for ($i = 1; $i <= 3; $i++) {
+                $this->assertSame(204, $this->dav('DELETE', "$folder/f$i.txt")['http_code'], "Deletion $i is under the limit");
+            }
+            $this->assertSame(403, $this->dav('DELETE', "$folder/f4.txt")['http_code'], 'Deletion past the limit must be refused');
+            $this->assertFolderExists("$folder/f4.txt", 'The refused file must still exist');
+
+            // The desktop client must see the content as non-deletable, so it restores
+            // instead of retrying the DELETE.
+            $this->assertStringNotContainsString('D', $this->permissionsOf("$folder/f5.txt"));
+
+            $trip = $this->findTrip('/files' . $folder);
+            $this->assertNotNull($trip, 'The trip must be listed for the admin');
+            $this->assertSame(ltrim($folder, '/'), $trip['visibleRoot']);
+            $this->assertSame(3, $trip['deletedCount']);
+
+            $restore = json_decode($this->ocs('POST', "/api/v1/guard/{$trip['id']}/restore", true)['body'], true);
+            $this->assertSame(3, $restore['ocs']['data']['restored'] ?? null, 'The three deleted files must be restored');
+            $this->assertFolderExists("$folder/f1.txt", 'f1 must be back');
+
+            $this->assertSame(200, $this->ocs('POST', "/api/v1/guard/{$trip['id']}/release")['http_code']);
+            $this->assertStringContainsString('D', $this->permissionsOf("$folder/f5.txt"), 'Delete permission must be back after release');
+            $this->assertSame(204, $this->dav('DELETE', "$folder/f5.txt")['http_code'], 'Deleting must work again after release');
+        });
+    }
+
+    public function testGuardSizeLimitLetsTheCrossingDeletionThrough(): void {
+        $folder = "/TestProt_GuardSize_{$this->runId}";
+        $this->createFolder($folder);
+        $this->createFile("$folder/big.bin", str_repeat('x', 1536 * 1024));
+        $this->createFile("$folder/small.txt", 'small');
+        $this->protectPath('/files' . $folder);
+
+        $this->withGuard(0, 1, function () use ($folder): void {
+            $this->assertSame(204, $this->dav('DELETE', "$folder/big.bin")['http_code'],
+                'A single file over the size limit must still be deletable');
+            $this->assertSame(403, $this->dav('DELETE', "$folder/small.txt")['http_code'],
+                'The deletion after the size limit was crossed must be refused');
+        });
+    }
+
+    public function testGuardCountsEverythingInsideADeletedSubfolder(): void {
+        // A folder sent to the Recycle Bin in Explorer reaches the server as ONE DELETE.
+        $folder = "/TestProt_GuardSub_{$this->runId}";
+        $this->createFolder($folder);
+        $this->createFolder("$folder/Sub");
+        for ($i = 1; $i <= 4; $i++) {
+            $this->createFile("$folder/Sub/f$i.txt", "content $i");
+        }
+        $this->protectPath('/files' . $folder);
+
+        $this->withGuard(3, 0, function () use ($folder): void {
+            $this->assertSame(403, $this->dav('DELETE', "$folder/Sub")['http_code'],
+                'A subfolder holding more items than the limit must be refused as a whole');
+            $this->assertFolderExists("$folder/Sub/f4.txt", 'Nothing inside it may be deleted');
+            $trip = $this->findTrip('/files' . $folder);
+            $this->assertSame(0, $trip['deletedCount'] ?? null);
+            $this->assertSame('Sub', $trip['refusedItem'] ?? null);
+        });
+    }
+
+    public function testGuardRefusesASubfolderOverTheSizeLimit(): void {
+        $folder = "/TestProt_GuardSubSize_{$this->runId}";
+        $this->createFolder($folder);
+        $this->createFolder("$folder/Sub");
+        $this->createFile("$folder/Sub/big.bin", str_repeat('x', 1536 * 1024));
+        $this->protectPath('/files' . $folder);
+
+        $this->withGuard(0, 1, function () use ($folder): void {
+            $this->assertSame(403, $this->dav('DELETE', "$folder/Sub")['http_code'],
+                'Unlike a single file, a subfolder over the size limit must be refused');
+            $this->assertFolderExists("$folder/Sub/big.bin");
+        });
+    }
+
+    public function testGuardNotificationActionsAnswerWhatTheDesktopClientExpects(): void {
+        // The desktop client removes a notification only when the action's reply is OCS
+        // XML with a success statuscode; a repeated click must succeed too.
+        $folder = "/TestProt_GuardOcs_{$this->runId}";
+        $this->createFolder($folder);
+        $this->createFolder("$folder/Sub");
+        $this->createFile("$folder/Sub/a.txt", 'a');
+        $this->createFile("$folder/Sub/b.txt", 'b');
+        $this->protectPath('/files' . $folder);
+
+        $this->withGuard(1, 0, function () use ($folder): void {
+            $this->assertSame(403, $this->dav('DELETE', "$folder/Sub")['http_code']);
+            $trip = $this->findTrip('/files' . $folder);
+            $this->assertNotNull($trip);
+
+            foreach (['first click', 'second click'] as $attempt) {
+                $reply = $this->ocs('POST', "/api/v1/guard/{$trip['id']}/release");
+                $this->assertStringContainsString('<?xml version="1.0"?>', $reply['body'], $attempt);
+                $this->assertMatchesRegularExpression('#<statuscode>(100|200|202)</statuscode>#', $reply['body'], $attempt);
+            }
+        });
+    }
+
+    public function testGuardDoesNotCountMissingItems(): void {
+        $folder = "/TestProt_GuardMissing_{$this->runId}";
+        $this->createFolder($folder);
+        $this->createFile("$folder/real.txt", 'content');
+        $this->protectPath('/files' . $folder);
+
+        $this->withGuard(2, 0, function () use ($folder): void {
+            for ($i = 1; $i <= 3; $i++) {
+                $this->assertSame(404, $this->dav('DELETE', "$folder/missing$i.txt")['http_code']);
+            }
+            $this->assertSame(204, $this->dav('DELETE', "$folder/real.txt")['http_code'],
+                'A DELETE answered with 404 deletes nothing and must not count');
+        });
+    }
 
     public function testCopyProtectedFolderIsBlocked(): void {
         $this->setupProtectedFolder("/TestProt_Copy_{$this->runId}");
@@ -459,6 +630,60 @@ class WebDAVProtectionTest extends TestCase {
             ($message ?: "Folder $davPath should NOT exist") . " (PROPFIND returned {$response['http_code']})");
     }
 
+    private function assertInTrash(string $basename, string $message = ''): void {
+        $url = $this->baseUrl . '/remote.php/dav/trashbin/' . $this->user . '/trash';
+        $response = $this->request('PROPFIND', $url, ['Depth' => '1']);
+        $this->assertSame(207, $response['http_code'], 'Trash bin PROPFIND failed');
+        $this->assertMatchesRegularExpression(
+            '#/trash/' . preg_quote(rawurlencode($basename), '#') . '\.d\d+/?<#',
+            $response['body'],
+            $message ?: "$basename should be in the trash bin"
+        );
+    }
+
+    /**
+     * Runs $test with the guard set to the given limits, then releases this user's trips
+     * and puts the previous settings back, whatever happened.
+     */
+    private function withGuard(int $maxItems, int $maxMb, callable $test): void {
+        $previous = json_decode($this->api('GET', '/api/guard')['body'], true)['settings'];
+        $this->api('POST', '/api/guard/settings', [
+            'enabled' => true, 'maxItems' => $maxItems, 'maxMb' => $maxMb,
+            'windowMinutes' => 10, 'blockHours' => 1,
+        ]);
+        try {
+            $test();
+        } finally {
+            foreach (json_decode($this->api('GET', '/api/guard')['body'], true)['trips'] as $trip) {
+                if ($trip['userId'] === $this->user) {
+                    $this->ocs('POST', "/api/v1/guard/{$trip['id']}/release");
+                }
+            }
+            $this->api('POST', '/api/guard/settings', [
+                'enabled' => $previous['enabled'], 'maxItems' => $previous['maxItems'], 'maxMb' => $previous['maxMb'],
+                'windowMinutes' => $previous['windowMinutes'], 'blockHours' => $previous['blockHours'],
+            ]);
+        }
+    }
+
+    private function findTrip(string $protectedPath): ?array {
+        foreach (json_decode($this->api('GET', '/api/guard')['body'], true)['trips'] as $trip) {
+            if ($trip['path'] === $protectedPath && $trip['userId'] === $this->user) {
+                return $trip;
+            }
+        }
+        return null;
+    }
+
+    private function permissionsOf(string $davPath): string {
+        $body = '<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns">'
+            . '<d:prop><oc:permissions/></d:prop></d:propfind>';
+        $response = $this->dav('PROPFIND', $davPath, ['Content-Type' => 'application/xml'], $body, 0);
+        $this->assertSame(207, $response['http_code'], "PROPFIND $davPath failed");
+        preg_match('#<oc:permissions>([^<]*)</oc:permissions>#', $response['body'], $m);
+        return $m[1] ?? '';
+    }
+
     // -------------------------------------------------------------------------
     // HTTP helpers
     // -------------------------------------------------------------------------
@@ -497,6 +722,21 @@ class WebDAVProtectionTest extends TestCase {
         $headers = ['Content-Type' => 'application/json', 'OCS-APIREQUEST' => 'true'];
         $body    = $data !== [] ? json_encode($data) : null;
         return $this->request($method, $url, $headers, $body);
+    }
+
+    /**
+     * Call one of the app's OCS endpoints the way the desktop client calls a
+     * notification action: Ocs-APIREQUEST header, form content type, and no Accept
+     * header, so the reply is XML unless $json is set.
+     *
+     * @return array{http_code: int, body: string}
+     */
+    private function ocs(string $method, string $endpoint, bool $json = false): array {
+        $headers = ['OCS-APIREQUEST' => 'true', 'Content-Type' => 'application/x-www-form-urlencoded'];
+        if ($json) {
+            $headers['Accept'] = 'application/json';
+        }
+        return $this->request($method, $this->baseUrl . '/ocs/v2.php/apps/folder_protection' . $endpoint, $headers);
     }
 
     /**

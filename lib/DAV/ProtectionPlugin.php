@@ -3,6 +3,7 @@ namespace OCA\FolderProtection\DAV;
 
 use OCA\DAV\Connector\Sabre\Node;
 use OCA\FolderProtection\ProtectionChecker;
+use OCA\FolderProtection\Service\DeleteGuardService;
 use OCA\FolderProtection\Service\NotificationService;
 use OCP\Files\Cache\ICache;
 use OCP\Files\FileInfo;
@@ -55,12 +56,14 @@ class ProtectionPlugin extends ServerPlugin {
     private $logger;
     private $server;
     private IL10N $l10n;
+    private DeleteGuardService $deleteGuard;
 
-    public function __construct(ProtectionChecker $protectionChecker, NotificationService $notificationService, LoggerInterface $logger, IL10N $l10n) {
+    public function __construct(ProtectionChecker $protectionChecker, NotificationService $notificationService, LoggerInterface $logger, IL10N $l10n, DeleteGuardService $deleteGuard) {
         $this->protectionChecker   = $protectionChecker;
         $this->notificationService = $notificationService;
         $this->logger              = $logger;
         $this->l10n                = $l10n;
+        $this->deleteGuard         = $deleteGuard;
     }
 
     public function initialize(Server $server) {
@@ -201,9 +204,9 @@ class ProtectionPlugin extends ServerPlugin {
                     // Must throw an exception — returning false from beforeBind causes Sabre to
                     // still send 201, which confuses the desktop client into infinite retry loops.
                     $this->touchAncestors($uri);
-                    $this->setHeaders('create', $this->l10n->t("The folder '%s' is protected", [$folderName]));
+                    $this->setHeaders('create', $this->l10n->t('The folder "%s" is protected.', [$folderName]));
                     $this->sendProtectionNotification($candidate, 'create');
-                    throw new FolderProtected($this->l10n->t("The folder '%s' is protected and cannot be created here.", [$folderName]));
+                    throw new FolderProtected($this->l10n->t('The folder "%s" is protected and cannot be created here.', [$folderName]));
                 }
             }
 
@@ -217,7 +220,7 @@ class ProtectionPlugin extends ServerPlugin {
         } catch (\Throwable $e) {
             if ($e instanceof \Sabre\DAV\Exception) throw $e;
             $this->logger->error("FolderProtection DAV: Error in beforeBind: " . $e->getMessage());
-            throw new FolderProtected($this->l10n->t('Protection check failed'));
+            throw new FolderProtected($this->l10n->t('The protection check failed.'));
         }
     }
 
@@ -241,11 +244,11 @@ class ProtectionPlugin extends ServerPlugin {
                             $reason = (string)$info['reason'];
                         }
                     } else {
-                        $reason = $this->l10n->t('Contains protected sub-folders');
+                        $reason = $this->l10n->t('Contains protected subfolders');
                     }
 
                     $folderName = basename($uri);
-                    $msg = $this->l10n->t("The folder '%s' is protected: %s", [$folderName, $reason]);
+                    $msg = $this->l10n->t('The folder "%1$s" is protected: %2$s', [$folderName, $reason]);
                     $this->setHeaders('delete', $msg);
                     $this->sendProtectionNotification($candidate, 'delete');
                     $this->cleanUpMoveSteppingStone();
@@ -253,11 +256,122 @@ class ProtectionPlugin extends ServerPlugin {
                     return false;
                 }
             }
+
+            if (!$this->checkDeleteGuard($uri, $pathsToCheck)) {
+                return false;
+            }
         } catch (\Throwable $e) {
             $this->logger->error("FolderProtection DAV: Error in beforeUnbind: " . $e->getMessage());
-            $this->sendErrorResponse(403, $this->l10n->t('Protection check failed'));
+            $this->sendErrorResponse(403, $this->l10n->t('The protection check failed.'));
             return false;
         }
+    }
+
+    /**
+     * Mass deletion guard for an item inside a protected folder (see DeleteGuardService).
+     * Returns false, with the 403 already written, when the deletion must be refused.
+     */
+    private function checkDeleteGuard(string $uri, array $pathsToCheck): bool {
+        $userId = $this->deleteGuard->getCurrentUserId();
+        if ($userId === null) {
+            return true;
+        }
+        // Candidates in different formats can match different entries ('/files/team/x'
+        // and '/__groupfolders/1/x'), so collect them all, nearest first.
+        $ancestors = [];
+        foreach ($pathsToCheck as $candidate) {
+            $ancestors = array_merge($ancestors, $this->protectionChecker->getProtectedAncestors($candidate));
+        }
+        if ($ancestors === []) {
+            return true;
+        }
+        $ancestors = array_values(array_unique($ancestors));
+        usort($ancestors, static fn (string $a, string $b): int => strlen($b) <=> strlen($a));
+
+        // A DELETE of something that does not exist deletes nothing: let Sabre answer
+        // 404 without counting it.
+        $stats = $this->getDeletionStats($uri);
+        if ($stats === null) {
+            return true;
+        }
+
+        $allowed = $this->deleteGuard->registerDelete(
+            $userId,
+            $ancestors,
+            $stats['items'],
+            $stats['bytes'],
+            $stats['isFile'],
+            basename($uri),
+            fn (): ?string => $this->findVisibleRoot($uri, $ancestors[0])
+        );
+        if ($allowed) {
+            return true;
+        }
+
+        $folderName = basename($this->findVisibleRoot($uri, $ancestors[0]) ?? $ancestors[0]);
+        $msg = $this->l10n->t('Too many deletions in the protected folder "%s". Deleting there is paused.', [$folderName]);
+        $this->setHeaders('delete', $msg);
+        $this->sendErrorResponse(403, $msg);
+        return false;
+    }
+
+    /**
+     * What deleting $uri removes: 1 item for a file, the folder plus everything in it
+     * for a folder, and the size (a folder's cached size; 0 when unknown). Null when
+     * there is no such node.
+     *
+     * @return array{items: int, bytes: int, isFile: bool}|null
+     */
+    private function getDeletionStats(string $uri): ?array {
+        try {
+            $node = $this->server->tree->getNodeForPath($uri);
+        } catch (\Sabre\DAV\Exception\NotFound $e) {
+            return null;
+        } catch (\Throwable $e) {
+            return ['items' => 1, 'bytes' => 0, 'isFile' => true];
+        }
+        if (!$node instanceof Node) {
+            return ['items' => 1, 'bytes' => 0, 'isFile' => true];
+        }
+        $info  = $node->getFileInfo();
+        // A folder's cached size may be -1 (unknown).
+        $bytes = max(0, (int)$info->getSize());
+        if ($info->getType() !== \OCP\Files\FileInfo::TYPE_FOLDER) {
+            return ['items' => 1, 'bytes' => $bytes, 'isFile' => true];
+        }
+        $items = 1 + $this->deleteGuard->countEntriesUnder((int)$info->getId());
+        return ['items' => $items, 'bytes' => $bytes, 'isFile' => false];
+    }
+
+    /**
+     * Walks up from $uri to the protected folder $protectedPath and returns it as the
+     * user sees it, relative to their files root ('Projects/2026'): the form in which
+     * trash items record their original location.
+     */
+    private function findVisibleRoot(string $uri, string $protectedPath): ?string {
+        $target  = $this->protectionChecker->normalizePath($protectedPath);
+        $current = $uri;
+        for ($depth = 0; $depth < 100; $depth++) {
+            $parent = dirname($current);
+            if ($parent === $current || $parent === '.' || $parent === '' || $parent === '/') {
+                return null;
+            }
+            $current = $parent;
+            try {
+                $node = $this->server->tree->getNodeForPath($current);
+            } catch (\Throwable $e) {
+                return null;
+            }
+            if (!$node instanceof Node) {
+                return null;
+            }
+            foreach ($this->getNodePathCandidates($node) as $candidate) {
+                if ($this->protectionChecker->normalizePath($candidate) === $target) {
+                    return trim($node->getPath(), '/');
+                }
+            }
+        }
+        return null;
     }
 
     public function beforeMove($sourcePath, $destinationPath) {
@@ -298,11 +412,11 @@ class ProtectionPlugin extends ServerPlugin {
                         $reason = (string)$info['reason'];
                     }
                 } elseif ($hasProtectedChild) {
-                    $reason = $this->l10n->t('Contains protected sub-folders');
+                    $reason = $this->l10n->t('Contains protected subfolders');
                 }
 
                 $folderName = basename($sourcePath);
-                $msg = $this->l10n->t("The folder '%s' is protected: %s", [$folderName, $reason]);
+                $msg = $this->l10n->t('The folder "%1$s" is protected: %2$s', [$folderName, $reason]);
                 $this->setHeaders('move', $msg);
                 $this->sendProtectionNotification($candidate, 'move');
                 // Clean up any empty stepping-stone the client may have pre-created at
@@ -318,14 +432,15 @@ class ProtectionPlugin extends ServerPlugin {
                     $destName = basename($destinationPath);
                     $this->logger->warning("FolderProtection DAV: Blocking rename to protected path: $destCandidate");
                     $this->deleteEmptyNode($sourcePath);
-                    $this->setHeaders('move', $this->l10n->t("Cannot rename to '%s': folder is protected", [$destName]));
-                    throw new FolderProtected($this->l10n->t("Cannot rename to '%s': this folder path is protected.", [$destName]));
+                    $msg = $this->l10n->t('Cannot rename to "%s": this folder path is protected.', [$destName]);
+                    $this->setHeaders('move', $msg);
+                    throw new FolderProtected($msg);
                 }
             }
         } catch (\Throwable $e) {
             if ($e instanceof \Sabre\DAV\Exception) throw $e;
             $this->logger->error("FolderProtection DAV: Error in beforeMove: " . $e->getMessage());
-            throw new FolderProtected($this->l10n->t('Protection check failed'));
+            throw new FolderProtected($this->l10n->t('The protection check failed.'));
         }
     }
 
@@ -406,21 +521,21 @@ class ProtectionPlugin extends ServerPlugin {
 
                 if ($directlyProtected) {
                     $info   = $this->protectionChecker->getProtectionInfo($checkSrc);
-                    $reason = (is_array($info) && !empty($info['reason'])) ? (string)$info['reason'] : 'Protected by server policy';
+                    $reason = (is_array($info) && !empty($info['reason'])) ? (string)$info['reason'] : $this->l10n->t('Protected by server policy');
                 } elseif ($hasProtectedChild) {
-                    $reason = $this->l10n->t('Contains protected sub-folders');
+                    $reason = $this->l10n->t('Contains protected subfolders');
                 } else {
                     $reason = $this->l10n->t('Protected by server policy');
                 }
                 $this->logger->warning("FolderProtection DAV: Blocking copy - source protected or inside/has protected folder: $checkSrc");
                 $this->setHeaders('copy', $reason);
                 $this->sendProtectionNotification($checkSrc, 'copy');
-                throw new FolderLocked($this->l10n->t("Cannot copy protected folder: %s", [basename($sourcePath)]));
+                throw new FolderLocked($this->l10n->t('The folder "%s" is protected and cannot be copied.', [basename($sourcePath)]));
             }
         } catch (\Throwable $e) {
             if ($e instanceof FolderLocked) throw $e;
             $this->logger->error("FolderProtection DAV: Error in beforeCopy: " . $e->getMessage());
-            throw new FolderLocked($this->l10n->t('Internal server error during protection check.'));
+            throw new FolderLocked($this->l10n->t('The protection check failed.'));
         }
     }
 
@@ -436,13 +551,13 @@ class ProtectionPlugin extends ServerPlugin {
                     $this->logger->warning("FolderProtection DAV: Blocking property update on protected path: $checkPath");
                     $this->setHeaders('prop_patch', $reason);
                     $this->sendProtectionNotification($checkPath, 'prop_patch');
-                    throw new FolderLocked($this->l10n->t('Cannot update properties of protected folder'));
+                    throw new FolderLocked($this->l10n->t('The properties of a protected folder cannot be changed.'));
                 }
             }
         } catch (\Throwable $e) {
             if ($e instanceof FolderLocked) throw $e;
             $this->logger->error("FolderProtection DAV: Error in propPatch: " . $e->getMessage());
-            throw new FolderLocked($this->l10n->t('Internal server error during protection check.'));
+            throw new FolderLocked($this->l10n->t('The protection check failed.'));
         }
     }
 
@@ -452,21 +567,21 @@ class ProtectionPlugin extends ServerPlugin {
                 foreach ($this->getInternalPathCandidates($uri) as $checkPath) {
                     if ($this->protectionChecker->isProtected($checkPath)) {
                         $info = $this->protectionChecker->getProtectionInfo($checkPath);
-                        $reason = 'Protected by server policy';
+                        $reason = $this->l10n->t('Protected by server policy');
                         if (is_array($info) && !empty($info['reason'])) {
                             $reason = (string)$info['reason'];
                         }
                         $this->logger->warning("FolderProtection DAV: Blocking exclusive lock on protected path: $checkPath");
                         $this->setHeaders('lock', $reason);
                         $this->sendProtectionNotification($checkPath, 'lock');
-                        throw new FolderLocked($this->l10n->t('Cannot lock items in protected folders'));
+                        throw new FolderLocked($this->l10n->t('Items in protected folders cannot be locked.'));
                     }
                 }
             }
         } catch (\Throwable $e) {
             if ($e instanceof FolderLocked) throw $e;
             $this->logger->error("FolderProtection DAV: Error in beforeLock: " . $e->getMessage());
-            throw new FolderLocked($this->l10n->t('Internal server error during protection check.'));
+            throw new FolderLocked($this->l10n->t('The protection check failed.'));
         }
     }
 

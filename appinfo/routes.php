@@ -11,6 +11,15 @@ return [
         ['name' => 'admin#listGroupFolders', 'url' => '/api/groupfolders', 'verb' => 'GET'],
         ['name' => 'admin#updateReason', 'url' => '/api/update-reason', 'verb' => 'POST'],
         ['name' => 'admin#browse', 'url' => '/api/browse', 'verb' => 'GET'],
+        ['name' => 'admin#saveDisplaySettings', 'url' => '/api/settings/display', 'verb' => 'POST'],
         ['name' => 'widget#getData', 'url' => '/api/widget/data', 'verb' => 'GET'],
-    ]
+        ['name' => 'guard#index', 'url' => '/api/guard', 'verb' => 'GET'],
+        ['name' => 'guard#saveSettings', 'url' => '/api/guard/settings', 'verb' => 'POST'],
+    ],
+    'ocs' => [
+        // Actions of the mass deletion guard's notifications: OCS so that the desktop
+        // client recognises the reply as a success (see GuardApiController).
+        ['name' => 'guardApi#release', 'url' => '/api/v1/guard/{id}/release', 'verb' => 'POST'],
+        ['name' => 'guardApi#restore', 'url' => '/api/v1/guard/{id}/restore', 'verb' => 'POST'],
+    ],
 ];

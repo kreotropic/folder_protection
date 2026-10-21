@@ -225,6 +225,26 @@ class ProtectionChecker {
     }
 
     /**
+     * Protected folders that strictly contain $path (the path itself excluded), nearest
+     * first. Used by the mass deletion guard, which counts deletions per protected
+     * folder. Prefix match over the cached list, like hasProtectedDescendant().
+     *
+     * @return list<string> normalised paths
+     */
+    public function getProtectedAncestors(string $path): array {
+        $path = $this->normalizePath($path);
+        $ancestors = [];
+        foreach ($this->getProtectedFolders() as $protectedPath) {
+            $protectedPath = $this->normalizePath($protectedPath);
+            if ($protectedPath !== '/' && str_starts_with($path, $protectedPath . '/')) {
+                $ancestors[] = $protectedPath;
+            }
+        }
+        usort($ancestors, static fn (string $a, string $b): int => strlen($b) <=> strlen($a));
+        return $ancestors;
+    }
+
+    /**
      * Returns true if ANY protected folder has the given basename.
      * Used by beforeBind to block creation of a folder whose name matches a protected
      * folder at a different location (prevents orphaned stepping-stone folders from

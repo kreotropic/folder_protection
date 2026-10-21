@@ -14,8 +14,8 @@
 // unrelated to this file — it drives hiding "copy"/"delete" from the context
 // menu, which has no declarative extension point in the public API.
 
-import { registerDavProperty } from '@nextcloud/files/dav'
 import { registerFileAction } from '@nextcloud/files'
+import { registerDavProperty } from '@nextcloud/files/dav'
 import { translate as t } from '@nextcloud/l10n'
 import { LOCK_SVG } from './lock-icon.js'
 
@@ -26,11 +26,20 @@ registerDavProperty('nc:is-deletable')
  * The webdav client auto-casts these text-node values ("true"/"false") to
  * real booleans while parsing the PROPFIND response, so both forms are
  * checked defensively rather than assuming which one a given version emits.
+ *
+ * @param {boolean|string} value a DAV property value
+ * @return {boolean}
  */
 function isTrue(value) {
 	return value === true || value === 'true'
 }
 
+/**
+ * Counterpart of isTrue(): an explicit false, not a missing value.
+ *
+ * @param {boolean|string} value a DAV property value
+ * @return {boolean}
+ */
 function isFalse(value) {
 	return value === false || value === 'false'
 }
@@ -39,17 +48,28 @@ function isFalse(value) {
  * A folder is shown as locked when it is itself protected, or when it
  * contains a protected descendant (mirrors StorageWrapper::getPermissions()'s
  * blocksDelete logic, which is exactly what nc:is-deletable already encodes).
+ *
+ * @param {object} node a Files app node
+ * @return {boolean}
  */
 function isLocked(node) {
 	const attrs = node?.attributes
-	if (!attrs) return false
+	if (!attrs) {
+		return false
+	}
 	return isTrue(attrs['is-protected']) || isFalse(attrs['is-deletable'])
 }
 
+/**
+ * Tooltip and accessible label of the badge.
+ *
+ * @param {object} node a locked Files app node
+ * @return {string}
+ */
 function badgeLabel(node) {
 	return isTrue(node.attributes?.['is-protected'])
 		? t('folder_protection', 'Protected')
-		: t('folder_protection', 'Contains protected sub-folders')
+		: t('folder_protection', 'Contains protected subfolders')
 }
 
 registerFileAction({
@@ -64,13 +84,21 @@ registerFileAction({
 	},
 	async renderInline({ nodes }) {
 		const node = nodes[0]
-		if (!node || !isLocked(node)) return null
+		if (!node || !isLocked(node)) {
+			return null
+		}
 
 		return createBadge(badgeLabel(node))
 	},
 	order: -100,
 })
 
+/**
+ * The lock badge element, shared by the list (renderInline) and the grid view.
+ *
+ * @param {string} label tooltip and accessible label
+ * @return {HTMLElement}
+ */
 function createBadge(label) {
 	const badge = document.createElement('span')
 	badge.className = 'fp-lock-badge'
@@ -93,6 +121,9 @@ function createBadge(label) {
 // re-evaluates each one instead of marking it once.
 const GRID_BADGE_CLASS = 'fp-lock-badge--grid'
 
+/**
+ * Add, update or remove the badge on every grid card currently rendered.
+ */
 function syncGridBadges() {
 	for (const row of document.querySelectorAll('.files-list--grid .files-list__row')) {
 		const node = row.__vue__?.source
@@ -123,10 +154,15 @@ function syncGridBadges() {
 	}
 }
 
+/**
+ * Re-sync the grid badges whenever the file list changes (batched per frame).
+ */
 function watchGridView() {
 	let scheduled = false
 	const schedule = () => {
-		if (scheduled) return
+		if (scheduled) {
+			return
+		}
 		scheduled = true
 		window.requestAnimationFrame(() => {
 			scheduled = false
@@ -138,7 +174,9 @@ function watchGridView() {
 		// Ignore our own badge insertions/removals, or every pass would trigger the next.
 		const relevant = mutations.some((m) => m.type === 'attributes'
 			|| [...m.addedNodes, ...m.removedNodes].some((n) => !(n instanceof Element) || !n.classList.contains(GRID_BADGE_CLASS)))
-		if (relevant) schedule()
+		if (relevant) {
+			schedule()
+		}
 	}).observe(document.body, {
 		childList: true,
 		subtree: true,
@@ -148,8 +186,13 @@ function watchGridView() {
 	schedule()
 }
 
+/**
+ * Add the badge styles once (also used to hide the badges, see fp-locks-hidden).
+ */
 function injectBadgeStyles() {
-	if (document.getElementById('folder-protection-badge-styles')) return
+	if (document.getElementById('folder-protection-badge-styles')) {
+		return
+	}
 
 	const style = document.createElement('style')
 	style.id = 'folder-protection-badge-styles'
