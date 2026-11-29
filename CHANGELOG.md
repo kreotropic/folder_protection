@@ -1,6 +1,6 @@
 # Changelog
 
-## [Unreleased]
+## [2.6.0] - 2026-11-29
 
 ### Added
 - **Mass deletion guard.** Content inside a protected folder can still be deleted, but a
@@ -81,7 +81,7 @@
   sync error. A move into the trash bin now follows the delete rules: allowed for
   anything that may be deleted, still refused for the protected folder itself and for
   folders that contain one. Team folders and external storage were not affected.
-- **Uploading a new file into a protected personal folder failed with 423 Locked.**
+- **Uploading a new file into a protected personal folder failed with 423 Locked** (#20).
   An upload is written to a `.part` file next to the target and then moved onto the
   real name. That move used a code path without the "inside the same protected folder"
   exception that renames already had. Both now share the same rules.

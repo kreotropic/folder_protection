@@ -56,11 +56,12 @@ Available in English, Portuguese, German, Spanish and French.]]></description>
         Ao refazer uma screenshot, dar-lhe o nome da nova versão e fazer push para main
         antes de submeter a release.
     -->
-    <screenshot>https://raw.githubusercontent.com/kreotropic/folder_protection/main/screenshots/Admin_Interface-2.5.1.png</screenshot>
-    <screenshot>https://raw.githubusercontent.com/kreotropic/folder_protection/main/screenshots/Add_Protection_Interface-2.5.1.png</screenshot>
-    <screenshot>https://raw.githubusercontent.com/kreotropic/folder_protection/main/screenshots/Folder_Picker-2.5.1.png</screenshot>
-    <screenshot>https://raw.githubusercontent.com/kreotropic/folder_protection/main/screenshots/Protected_Folder-2.5.1.png</screenshot>
-    <screenshot>https://raw.githubusercontent.com/kreotropic/folder_protection/main/screenshots/Widget-2.5.1.png</screenshot>
+    <screenshot>https://raw.githubusercontent.com/kreotropic/folder_protection/main/screenshots/Admin_Interface-2.6.0.png</screenshot>
+    <screenshot>https://raw.githubusercontent.com/kreotropic/folder_protection/main/screenshots/Add_Protection_Interface-2.6.0.png</screenshot>
+    <screenshot>https://raw.githubusercontent.com/kreotropic/folder_protection/main/screenshots/Folder_Picker-2.6.0.png</screenshot>
+    <screenshot>https://raw.githubusercontent.com/kreotropic/folder_protection/main/screenshots/Protected_Folder-2.6.0.png</screenshot>
+    <screenshot>https://raw.githubusercontent.com/kreotropic/folder_protection/main/screenshots/Mass_Deletion_Guard-2.6.0.png</screenshot>
+    <screenshot>https://raw.githubusercontent.com/kreotropic/folder_protection/main/screenshots/Widget-2.6.0.png</screenshot>
 
     <dependencies>
         <php min-version="8.3"/>
