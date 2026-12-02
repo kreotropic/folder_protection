@@ -155,4 +155,27 @@ class ProtectionPropertyPluginTest extends TestCase {
 		$plugin->recordListedFolders();
 		$plugin->recordListedFolders();
 	}
+
+	public function testFilesAppLearnsUntilWhenDeletingIsPaused(): void {
+		$this->guard->method('hasEtagSalts')->willReturn(false);
+		$this->guard->method('hasActiveTrips')->willReturn(true);
+		$this->guard->method('tripsCovering')->willReturn([7]);
+		$this->guard->method('pausedUntil')->with('alice', [7])->willReturn(1_800_003_600);
+
+		$propFind = new PropFind('files/alice/F/b/y.txt', [ProtectionPropertyPlugin::PROP_DELETION_PAUSED_UNTIL]);
+		$this->plugin()->propFind($propFind, $this->node(File::class, 41, 'files/F/b/y.txt'));
+
+		$this->assertSame('1800003600', $propFind->get(ProtectionPropertyPlugin::PROP_DELETION_PAUSED_UNTIL));
+	}
+
+	public function testNothingIsPausedWithoutATrip(): void {
+		$this->guard->method('hasEtagSalts')->willReturn(false);
+		$this->guard->method('hasActiveTrips')->willReturn(false);
+		$this->guard->expects($this->never())->method('pausedUntil');
+
+		$propFind = new PropFind('files/alice/F/b/y.txt', [ProtectionPropertyPlugin::PROP_DELETION_PAUSED_UNTIL]);
+		$this->plugin()->propFind($propFind, $this->node(File::class, 41, 'files/F/b/y.txt'));
+
+		$this->assertSame('', $propFind->get(ProtectionPropertyPlugin::PROP_DELETION_PAUSED_UNTIL));
+	}
 }

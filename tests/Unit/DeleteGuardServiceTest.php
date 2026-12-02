@@ -320,4 +320,18 @@ class DeleteGuardServiceTest extends TestCase {
 		$this->assertSame([], $this->store->dirs);
 		$this->assertSame(0, $this->store->addDirsCalls);
 	}
+
+	public function testPausedUntilIsTheEndOfTheActiveTrip(): void {
+		$guard = $this->service();
+		$tripId = $this->trip($guard);
+		$expires = $this->store->trips[$tripId]['expires_at'];
+
+		$this->assertGreaterThan($this->now, $expires);
+		$this->assertSame($expires, $guard->pausedUntil(self::USER, [$tripId]));
+		$this->assertNull($guard->pausedUntil(self::USER, [$tripId + 1]), 'Another trip');
+		$this->assertNull($guard->pausedUntil('bob', [$tripId]), 'Another user');
+
+		$guard->release($tripId, 'admin');
+		$this->assertNull($this->service()->pausedUntil(self::USER, [$tripId]), 'Released');
+	}
 }

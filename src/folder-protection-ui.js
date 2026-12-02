@@ -3,6 +3,7 @@
 import { loadState } from '@nextcloud/initial-state'
 
 import './files-list-lock-badge.js'
+import './files-guard-paused.js'
 
 /**
  * Folder Protection UI Module

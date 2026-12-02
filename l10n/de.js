@@ -146,6 +146,8 @@ OC.L10N.register(
     "This folder is protected and cannot be moved." : "Dieser Ordner ist geschützt und kann nicht verschoben werden.",
     "This protection no longer exists." : "Dieser Schutz existiert nicht mehr.",
     "_%n folder protected_::_%n folders protected_" : ["%n Ordner geschützt", "%n Ordner geschützt"],
-    "_Failed to protect %n folder_::_Failed to protect %n folders_" : ["%n Ordner konnte nicht geschützt werden", "%n Ordner konnten nicht geschützt werden"]
+    "_Failed to protect %n folder_::_Failed to protect %n folders_" : ["%n Ordner konnte nicht geschützt werden", "%n Ordner konnten nicht geschützt werden"],
+    "Deletion paused" : "Löschen pausiert",
+    "Deleting here is paused until {date} because many items were deleted in a short time. An administrator can release it sooner." : "Löschen ist hier bis {date} pausiert, weil in kurzer Zeit viele Elemente gelöscht wurden. Eine Administratorin oder ein Administrator kann es früher freigeben."
 },
 "nplurals=2; plural=(n != 1);");

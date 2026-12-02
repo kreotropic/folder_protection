@@ -29,6 +29,8 @@ class ProtectionPropertyPlugin extends ServerPlugin {
 	public const PROP_IS_DELETABLE = '{http://nextcloud.org/ns}is-deletable';
 	public const PROP_IS_RENAMEABLE = '{http://nextcloud.org/ns}is-renameable';
 	public const PROP_IS_MOVEABLE = '{http://nextcloud.org/ns}is-moveable';
+	/** Unix time when the guard's pause on deleting this item ends by itself, or empty. */
+	public const PROP_DELETION_PAUSED_UNTIL = '{http://nextcloud.org/ns}deletion-paused-until';
 
 	// Propriedade OwnCloud de permissões — lida pelo cliente desktop para decidir operações
 	public const PROP_OC_PERMISSIONS = '{http://owncloud.org/ns}permissions';
@@ -41,6 +43,7 @@ class ProtectionPropertyPlugin extends ServerPlugin {
 		self::PROP_IS_DELETABLE,
 		self::PROP_IS_RENAMEABLE,
 		self::PROP_IS_MOVEABLE,
+		self::PROP_DELETION_PAUSED_UNTIL,
 		self::PROP_OC_PERMISSIONS,
 	];
 
@@ -165,6 +168,12 @@ class ProtectionPropertyPlugin extends ServerPlugin {
 
 		$propFind->handle(self::PROP_IS_MOVEABLE, function () use ($isProtected) {
 			return $isProtected ? 'false' : 'true';
+		});
+
+		// Lets the Files app say why the delete action is gone (files-guard-paused.js).
+		$propFind->handle(self::PROP_DELETION_PAUSED_UNTIL, function () use ($guardTrips, $userId): string {
+			$until = $guardTrips !== [] ? $this->deleteGuard->pausedUntil($userId, $guardTrips) : null;
+			return $until !== null ? (string)$until : '';
 		});
 
 		// 4. Remover 'D' (delete) de oc:permissions para pastas protegidas.

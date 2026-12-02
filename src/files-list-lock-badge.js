@@ -48,6 +48,8 @@ function isFalse(value) {
  * A folder is shown as locked when it is itself protected, or when it
  * contains a protected descendant (mirrors StorageWrapper::getPermissions()'s
  * blocksDelete logic, which is exactly what nc:is-deletable already encodes).
+ * Not while the mass deletion guard pauses deleting there: that also makes it
+ * non-deletable for a while, and files-guard-paused.js says so instead.
  *
  * @param {object} node a Files app node
  * @return {boolean}
@@ -57,7 +59,8 @@ function isLocked(node) {
 	if (!attrs) {
 		return false
 	}
-	return isTrue(attrs['is-protected']) || isFalse(attrs['is-deletable'])
+	return isTrue(attrs['is-protected'])
+		|| (isFalse(attrs['is-deletable']) && !attrs['deletion-paused-until'])
 }
 
 /**

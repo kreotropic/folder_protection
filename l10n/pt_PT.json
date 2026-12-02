@@ -145,7 +145,9 @@
         "This folder is protected and cannot be moved.": "Esta pasta está protegida e não pode ser movida.",
         "This protection no longer exists.": "Esta proteção já não existe.",
         "_%n folder protected_::_%n folders protected_": ["%n pasta protegida", "%n pastas protegidas"],
-        "_Failed to protect %n folder_::_Failed to protect %n folders_": ["Não foi possível proteger %n pasta", "Não foi possível proteger %n pastas"]
+        "_Failed to protect %n folder_::_Failed to protect %n folders_": ["Não foi possível proteger %n pasta", "Não foi possível proteger %n pastas"],
+        "Deletion paused": "Eliminação em pausa",
+        "Deleting here is paused until {date} because many items were deleted in a short time. An administrator can release it sooner.": "A eliminação aqui está em pausa até {date}, porque foram eliminados muitos itens em pouco tempo. Um administrador pode libertá-la mais cedo."
     },
     "plurals": "nplurals=2; plural=(n != 1);"
 }

@@ -305,6 +305,21 @@ class DeleteGuardService {
 	}
 
 	/**
+	 * When the last of these active trips ends by itself, or null when none is active.
+	 *
+	 * @param list<int> $tripIds
+	 */
+	public function pausedUntil(string $userId, array $tripIds): ?int {
+		$until = null;
+		foreach ($this->activeTrips($userId) as $trip) {
+			if (in_array($trip['id'], $tripIds, true)) {
+				$until = max($until ?? 0, $trip['expires_at']);
+			}
+		}
+		return $until;
+	}
+
+	/**
 	 * Whether any folder's etag may differ for this user. One cache read per request
 	 * for everybody else, as before 2.6.1.
 	 */

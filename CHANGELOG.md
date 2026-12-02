@@ -26,10 +26,24 @@ enabled and Team folders or shared folders are in use.
   Refused moves and folder creations no longer change modification times either.
 - After a refused deletion, the new etag did not reach the folders above, so desktop
   clients syncing from higher up did not notice it and kept retrying the deletion.
+- **"Restore deleted items" and "Release" could do nothing in the desktop client.** The
+  notification kept the server address of the request that tripped the guard (or
+  `overwrite.cli.url` when the background job sent it). When that address differs from
+  the one the desktop client uses, for example behind a reverse proxy or with an
+  internal host name, the client sent the action to an address it could not reach and
+  nothing happened. The links are now built for the address of whoever reads the
+  notification, which also fixes notifications sent before the update.
+- While the guard paused deletions in a folder, its subfolders showed the lock icon
+  with "Contains protected subfolders", and Copy was missing from their menu.
 - An internal error in the WebDAV lock checks named a class that does not exist, so it
   failed with a different error than intended.
 
 ### Added
+- **The Files app says why the Delete action is gone.** While the guard pauses a user's
+  deletions in a folder, the Files app drops Delete for its content, with no
+  explanation. A "Deletion paused" action now takes its place, in the row menu and in
+  the selection bar. It shows until when deleting is paused and that an administrator
+  can release it sooner.
 - `occ folder-protection:guard:list [--all]` lists the guard's stops with their IDs, which
   the admin page does not show.
 - `occ folder-protection:guard:end <id> [--no-touch]` (also `folder_protection:guard:end`)
