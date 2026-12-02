@@ -175,7 +175,8 @@ class Application extends App implements IBootstrap {
 		// e todas as notificações de bloqueio são descartadas em prepare().
 		$context->registerService(\OCA\FolderProtection\Notification\Notifier::class, function ($c) {
 			return new \OCA\FolderProtection\Notification\Notifier(
-				$c->get(\OCP\L10N\IFactory::class)
+				$c->get(\OCP\L10N\IFactory::class),
+				$c->get(\OCP\IURLGenerator::class),
 			);
 		});
 		$context->registerNotifierService(\OCA\FolderProtection\Notification\Notifier::class);

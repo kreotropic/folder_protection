@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace OCA\FolderProtection\Notification;
 
+use OCP\IURLGenerator;
 use OCP\L10N\IFactory;
 use OCP\Notification\INotification;
 use OCP\Notification\INotifier;
@@ -11,7 +12,10 @@ use OCP\Notification\INotifier;
 class Notifier implements INotifier {
 	protected $factory;
 
-	public function __construct(IFactory $factory) {
+	public function __construct(
+		IFactory $factory,
+		private IURLGenerator $urlGenerator,
+	) {
 		$this->factory = $factory;
 	}
 
@@ -77,11 +81,28 @@ class Notifier implements INotifier {
 			throw new \OCP\Notification\UnknownNotificationException();
 		}
 
+		// The guard's links are built here, for the server address of whoever reads the
+		// notification: the ones stored with it carry the address of the request that
+		// tripped the guard (or overwrite.cli.url from the background job), which the
+		// reader's desktop client may not reach. Its action then silently does nothing.
+		$tripId = $notification->getObjectType() === 'guard_trip' ? (int)$notification->getObjectId() : 0;
+		if ($subject === 'guard_tripped') {
+			$notification->setLink($this->urlGenerator->linkToRouteAbsolute('files.view.index', ['dir' => '/' . ltrim($params['folder'], '/')]));
+		} elseif ($subject === 'guard_tripped_admin') {
+			$notification->setLink($this->urlGenerator->linkToRouteAbsolute('settings.AdminSettings.index', ['section' => 'folder_protection']));
+		}
+
 		foreach ($notification->getActions() as $action) {
 			if ($action->getLabel() === 'restore') {
 				$action->setParsedLabel($l->t('Restore deleted items'));
+				if ($tripId > 0) {
+					$action->setLink($this->urlGenerator->linkToOCSRouteAbsolute('folder_protection.guardApi.restore', ['id' => $tripId]), 'POST');
+				}
 			} elseif ($action->getLabel() === 'release') {
 				$action->setParsedLabel($l->t('Release'));
+				if ($tripId > 0) {
+					$action->setLink($this->urlGenerator->linkToOCSRouteAbsolute('folder_protection.guardApi.release', ['id' => $tripId]), 'POST');
+				}
 			}
 			$notification->addParsedAction($action);
 		}
