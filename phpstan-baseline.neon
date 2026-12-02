@@ -7,30 +7,6 @@ parameters:
 			path: lib/Command/Unprotect.php
 
 		-
-			message: '#^Instantiated class Sabre\\DAV\\Exception\\InternalServerError not found\.$#'
-			identifier: class.notFound
-			count: 2
-			path: lib/DAV/LockPlugin.php
-
-		-
-			message: '#^Throwing object of an unknown class Sabre\\DAV\\Exception\\InternalServerError\.$#'
-			identifier: class.notFound
-			count: 2
-			path: lib/DAV/LockPlugin.php
-
-		-
-			message: '#^Strict comparison using \!\=\= between non\-falsy\-string and '''' will always evaluate to true\.$#'
-			identifier: notIdentical.alwaysTrue
-			count: 1
-			path: lib/DAV/ProtectionPlugin.php
-
-		-
-			message: '#^Property OCA\\FolderProtection\\DAV\\ProtectionPropertyPlugin\:\:\$server is never read, only written\.$#'
-			identifier: property.onlyWritten
-			count: 1
-			path: lib/DAV/ProtectionPropertyPlugin.php
-
-		-
 			message: '#^Strict comparison using \!\=\= between array\<string, mixed\> and null will always evaluate to true\.$#'
 			identifier: notIdentical.alwaysTrue
 			count: 1

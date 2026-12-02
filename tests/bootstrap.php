@@ -21,4 +21,5 @@ foreach ([
 if ($ncRoot !== null) {
 	require_once $ncRoot . '/lib/composer/autoload.php';  // OCP interfaces
 	require_once $ncRoot . '/3rdparty/autoload.php';      // Doctrine DBAL etc.
+	require_once $ncRoot . '/apps/dav/composer/autoload.php'; // OCA\DAV nodes, mocked by the DAV plugin tests
 }

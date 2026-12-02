@@ -81,4 +81,45 @@ trait GroupFolderStorageTrait {
 			return [];
 		}
 	}
+
+	/**
+	 * File ids of the folder at $uri (when $includeSelf) and of every folder above it up to
+	 * the user's root, nearest first: the folders whose etag must change for the desktop
+	 * client to walk down to $uri again. Works for both DAV roots ('files/{user}/a/b' and
+	 * the legacy 'a/b'); stops at the first path that is not a folder of the user.
+	 *
+	 * @return list<int>
+	 */
+	private function collectFolderChain(string $uri, bool $includeSelf): array {
+		$ids = [];
+		$current = trim($uri, '/');
+		if (!$includeSelf) {
+			$current = $this->parentUri($current);
+		}
+		for ($depth = 0; $current !== null && $depth < 100; $depth++) {
+			try {
+				$node = $this->server->tree->getNodeForPath($current);
+			} catch (\Throwable $e) {
+				break;
+			}
+			if (!$node instanceof \OCA\DAV\Connector\Sabre\Directory) {
+				break;
+			}
+			$id = $node->getId();
+			if ($id !== null) {
+				$ids[] = $id;
+			}
+			$current = $this->parentUri($current);
+		}
+		return $ids;
+	}
+
+	/** Parent of a DAV path, '' for a top-level item, null above the root. */
+	private function parentUri(?string $uri): ?string {
+		if ($uri === null || $uri === '') {
+			return null;
+		}
+		$parent = dirname($uri);
+		return ($parent === '.' || $parent === '/') ? '' : $parent;
+	}
 }

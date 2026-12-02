@@ -102,7 +102,8 @@ class Application extends App implements IBootstrap {
 				$c->get(NotificationService::class),
 				$c->get(LoggerInterface::class),
 				$c->get(\OCP\L10N\IFactory::class)->get('folder_protection'),
-				$c->get(\OCA\FolderProtection\Service\DeleteGuardService::class)
+				$c->get(\OCA\FolderProtection\Service\DeleteGuardService::class),
+				$c->get(\OCA\FolderProtection\Service\EtagRefresher::class)
 			);
 		});
 

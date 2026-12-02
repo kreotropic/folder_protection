@@ -35,6 +35,9 @@ class WebDAVProtectionTest extends TestCase {
 	/** Unique suffix to avoid name collisions between test runs */
 	private string $runId;
 
+	/** @var list<callable(): mixed> undone in tearDown, last first (users, groups, Team folder access) */
+	private array $cleanups = [];
+
 	// -------------------------------------------------------------------------
 	// PHPUnit lifecycle
 	// -------------------------------------------------------------------------
@@ -74,6 +77,11 @@ class WebDAVProtectionTest extends TestCase {
 			$this->dav('DELETE', $path);
 		}
 		$this->createdDavPaths = [];
+
+		foreach (array_reverse($this->cleanups) as $cleanup) {
+			$cleanup();
+		}
+		$this->cleanups = [];
 	}
 
 	// -------------------------------------------------------------------------
@@ -425,6 +433,62 @@ class WebDAVProtectionTest extends TestCase {
 		});
 	}
 
+	// -------------------------------------------------------------------------
+	// Tests: etags (2.6.1). In a Team folder or a share the file cache is shared,
+	// so an etag change there makes every client of every user re-read the folder.
+	// -------------------------------------------------------------------------
+
+	public function testGuardTripChangesNoEtagSeenByAnotherUserOfTheFolder(): void {
+		$folder = "/TestProt_GuardIso_{$this->runId}";
+		$this->createGuardTree($folder);
+		$this->protectPath('/files' . $folder);
+		[$other, $otherPassword] = $this->createUser();
+		$target = $this->shareWith($folder, $other);
+
+		$this->assertGuardOnlyChangesTheStoppedUsersEtags($folder, '/files' . $folder, $other, $otherPassword, $target);
+	}
+
+	public function testGuardTripInTeamFolderChangesNoEtagSeenByOtherMembers(): void {
+		// The incident of 2026-12-02: a trip in a Team folder re-tagged it for every member.
+		$gfPath = $this->resolveGroupFolderPath('team');
+		$name = "TestProt_GuardIsoTeam_{$this->runId}";
+		$folder = "/team/$name";
+		$this->createGuardTree($folder);
+		$this->protectPath($gfPath . '/' . $name);
+		[$other, $otherPassword] = $this->createUser();
+		$this->addToTeamFolder((int)substr($gfPath, strlen('/__groupfolders/')), $other);
+
+		$this->assertGuardOnlyChangesTheStoppedUsersEtags($folder, $gfPath . '/' . $name, $other, $otherPassword, $folder);
+	}
+
+	public function testRefusedDeleteOfAFolderHoldingAProtectedOneTouchesOnlyItsPath(): void {
+		$folder = "/TestProt_RefuseEtag_{$this->runId}";
+		$this->createFolder($folder);
+		$this->createFolder("$folder/C");
+		$this->createFolder("$folder/C/Prot");
+		$this->createFolder("$folder/C/Prot/Deep");
+		$this->createFile("$folder/C/Prot/f.txt", 'f');
+		$this->createFile("$folder/C/other.txt", 'o');
+		$this->protectPath("/files$folder/C/Prot");
+		[$other, $otherPassword] = $this->createUser();
+		$target = $this->shareWith($folder, $other);
+
+		$paths = ['', '/C', '/C/Prot', '/C/Prot/Deep', '/C/Prot/f.txt', '/C/other.txt'];
+		$before = $this->stateOf($target, $paths, $other, $otherPassword);
+
+		$this->assertSame(403, $this->dav('DELETE', "$folder/C")['http_code']);
+
+		$after = $this->stateOf($target, $paths, $other, $otherPassword);
+		$this->assertNotSame($before['/C']['etag'], $after['/C']['etag'], 'The refused folder is re-read');
+		$this->assertNotSame($before['']['etag'], $after['']['etag'], 'And the folders above it, so that clients walk down to it');
+		foreach (['/C/Prot', '/C/Prot/Deep', '/C/Prot/f.txt', '/C/other.txt'] as $path) {
+			$this->assertSame($before[$path]['etag'], $after[$path]['etag'], "Nothing below the refused folder changes ($path)");
+		}
+		foreach ($paths as $path) {
+			$this->assertSame($before[$path]['modified'], $after[$path]['modified'], "No modification time changes ($path)");
+		}
+	}
+
 	public function testCopyProtectedFolderIsBlocked(): void {
 		$this->setupProtectedFolder("/TestProt_Copy_{$this->runId}");
 
@@ -648,6 +712,9 @@ class WebDAVProtectionTest extends TestCase {
 	 */
 	private function withGuard(int $maxItems, int $maxMb, callable $test): void {
 		$previous = json_decode($this->api('GET', '/api/guard')['body'], true)['settings'];
+		if (!($previous['countingAvailable'] ?? true)) {
+			$this->markTestSkipped('No memory cache: the guard cannot count deletions');
+		}
 		$this->api('POST', '/api/guard/settings', [
 			'enabled' => true, 'maxItems' => $maxItems, 'maxMb' => $maxMb,
 			'windowMinutes' => 10, 'blockHours' => 1,
@@ -665,6 +732,137 @@ class WebDAVProtectionTest extends TestCase {
 				'windowMinutes' => $previous['windowMinutes'], 'blockHours' => $previous['blockHours'],
 			]);
 		}
+	}
+
+	/**
+	 * F with a/{x1,x2,x3,x4} and b/y, deleted down to the guard limit of 2 so that the next
+	 * deletion trips it.
+	 */
+	private function createGuardTree(string $folder): void {
+		$this->createFolder($folder);
+		$this->createFolder("$folder/a");
+		$this->createFolder("$folder/b");
+		for ($i = 1; $i <= 4; $i++) {
+			$this->createFile("$folder/a/x$i.txt", "x$i");
+		}
+		$this->createFile("$folder/b/y.txt", 'y');
+	}
+
+	/**
+	 * Trips the guard in $folder as the test user and checks, before the trip, during it
+	 * and after the release, that $other (who sees the folder at $otherPath) never sees an
+	 * etag change, while the test user's client is sent exactly down the path of the
+	 * refused deletion, and at the end also to what it listed during the trip.
+	 */
+	private function assertGuardOnlyChangesTheStoppedUsersEtags(string $folder, string $protectedPath, string $other, string $otherPassword, string $otherPath): void {
+		$this->withGuard(2, 0, function () use ($folder, $protectedPath, $other, $otherPassword, $otherPath): void {
+			$this->assertSame(204, $this->dav('DELETE', "$folder/a/x1.txt")['http_code']);
+			$this->assertSame(204, $this->dav('DELETE', "$folder/a/x2.txt")['http_code']);
+			$paths = ['', '/a', '/b'];
+			$mine = $this->stateOf($folder, $paths);
+			$theirs = $this->stateOf($otherPath, $paths, $other, $otherPassword);
+
+			$this->assertSame(403, $this->dav('DELETE', "$folder/a/x3.txt")['http_code'], 'The third deletion trips the guard');
+			$this->assertNotNull($this->findTrip($protectedPath));
+
+			$this->assertSame($theirs, $this->stateOf($otherPath, $paths, $other, $otherPassword), 'Another user sees no etag change when the guard trips');
+			$during = $this->stateOf($folder, $paths);
+			$this->assertNotSame($mine['/a']['etag'], $during['/a']['etag'], 'The folder of the refused deletion is re-read by the stopped user');
+			$this->assertNotSame($mine['']['etag'], $during['']['etag'], 'And the folders above it');
+			$this->assertSame($mine['/b']['etag'], $during['/b']['etag'], 'A sibling is not re-read');
+
+			// The stopped user's client lists b: it stores its content without D.
+			$this->assertStringNotContainsString('D', $this->permissionsOf("$folder/b/y.txt"));
+			$this->dav('PROPFIND', "$folder/b", ['Content-Type' => 'application/xml'],
+				'<?xml version="1.0"?><d:propfind xmlns:d="DAV:" xmlns:oc="http://owncloud.org/ns"><d:prop><oc:permissions/></d:prop></d:propfind>', 1);
+
+			$trip = $this->findTrip($protectedPath);
+			$this->assertSame(200, $this->ocs('POST', "/api/v1/guard/{$trip['id']}/release")['http_code']);
+
+			$this->assertSame($theirs, $this->stateOf($otherPath, $paths, $other, $otherPassword), 'Another user sees no etag change when the trip ends');
+			$after = $this->stateOf($folder, $paths);
+			$this->assertNotSame($during['/a']['etag'], $after['/a']['etag'], 'The stopped user re-reads the recorded folders at the end');
+			$this->assertNotSame($during['/b']['etag'], $after['/b']['etag'], 'And the folder it listed during the trip');
+			$this->assertStringContainsString('D', $this->permissionsOf("$folder/b/y.txt"));
+		});
+	}
+
+	/**
+	 * Etag and modification time of $base . $path for each path, as $user sees them
+	 * (the test user by default).
+	 *
+	 * @param list<string> $paths
+	 * @return array<string, array{etag: string, modified: string}>
+	 */
+	private function stateOf(string $base, array $paths, ?string $user = null, ?string $password = null): array {
+		$user ??= $this->user;
+		$body = '<?xml version="1.0"?><d:propfind xmlns:d="DAV:"><d:prop><d:getetag/><d:getlastmodified/></d:prop></d:propfind>';
+		$state = [];
+		foreach ($paths as $path) {
+			$url = $this->baseUrl . '/remote.php/dav/files/' . rawurlencode($user) . implode('/', array_map('rawurlencode', explode('/', $base . $path)));
+			$response = $this->request('PROPFIND', $url, ['Depth' => '0', 'Content-Type' => 'application/xml'], $body, $password !== null ? [$user, $password] : null);
+			$this->assertSame(207, $response['http_code'], "PROPFIND $base$path as $user failed");
+			preg_match('#<d:getetag>([^<]*)</d:getetag>#', $response['body'], $etag);
+			preg_match('#<d:getlastmodified>([^<]*)</d:getlastmodified>#', $response['body'], $modified);
+			$state[$path] = ['etag' => $etag[1] ?? '', 'modified' => $modified[1] ?? ''];
+		}
+		return $state;
+	}
+
+	/**
+	 * A throwaway user, created through the provisioning API and deleted in tearDown.
+	 *
+	 * @return array{0: string, 1: string} user id and password
+	 */
+	private function createUser(): array {
+		$userId = "fp_it_{$this->runId}";
+		$password = 'Fp-' . bin2hex(random_bytes(8)) . '-9x';
+		$response = $this->ocsAdmin('POST', '/cloud/users', ['userid' => $userId, 'password' => $password]);
+		if ($response['http_code'] !== 200) {
+			$this->markTestSkipped("Could not create a second user (HTTP {$response['http_code']})");
+		}
+		$this->cleanups[] = fn () => $this->ocsAdmin('DELETE', '/cloud/users/' . rawurlencode($userId));
+		return [$userId, $password];
+	}
+
+	/** Shares a folder of the test user with $userId; returns where it shows up for them. */
+	private function shareWith(string $davPath, string $userId): string {
+		$response = $this->ocsAdmin('POST', '/apps/files_sharing/api/v1/shares', [
+			'path' => $davPath, 'shareType' => 0, 'shareWith' => $userId, 'permissions' => 31,
+		]);
+		$target = json_decode($response['body'], true)['ocs']['data']['file_target'] ?? null;
+		if ($response['http_code'] !== 200 || !is_string($target)) {
+			$this->markTestSkipped("Could not share $davPath (HTTP {$response['http_code']})");
+		}
+		return $target;
+	}
+
+	/** Gives $userId access to a Team folder through a throwaway group. */
+	private function addToTeamFolder(int $folderId, string $userId): void {
+		$group = "fp_it_{$this->runId}";
+		if ($this->ocsAdmin('POST', '/cloud/groups', ['groupid' => $group])['http_code'] !== 200) {
+			$this->markTestSkipped('Could not create a group');
+		}
+		$this->cleanups[] = fn () => $this->ocsAdmin('DELETE', '/cloud/groups/' . rawurlencode($group));
+		$this->ocsAdmin('POST', '/cloud/users/' . rawurlencode($userId) . '/groups', ['groupid' => $group]);
+
+		$url = $this->baseUrl . "/index.php/apps/groupfolders/folders/$folderId/groups";
+		$headers = ['OCS-APIREQUEST' => 'true', 'Content-Type' => 'application/x-www-form-urlencoded'];
+		if ($this->request('POST', $url, $headers, http_build_query(['group' => $group]))['http_code'] !== 200) {
+			$this->markTestSkipped('Could not add a group to the Team folder (groupfolders API)');
+		}
+		$this->cleanups[] = fn () => $this->request('DELETE', "$url/" . rawurlencode($group), $headers);
+	}
+
+	/**
+	 * Core OCS API (provisioning, sharing) as the test user, who is an admin.
+	 *
+	 * @param array<string, mixed> $form
+	 * @return array{http_code: int, body: string}
+	 */
+	private function ocsAdmin(string $method, string $endpoint, array $form = []): array {
+		$headers = ['OCS-APIREQUEST' => 'true', 'Accept' => 'application/json', 'Content-Type' => 'application/x-www-form-urlencoded'];
+		return $this->request($method, $this->baseUrl . '/ocs/v2.php' . $endpoint, $headers, $form !== [] ? http_build_query($form) : null);
 	}
 
 	private function findTrip(string $protectedPath): ?array {
@@ -743,15 +941,16 @@ class WebDAVProtectionTest extends TestCase {
 	/**
 	 * Execute an HTTP request using curl.
 	 *
+	 * @param array{0: string, 1: string}|null $auth user and password, the test user by default
 	 * @return array{http_code: int, body: string}
 	 */
-	private function request(string $method, string $url, array $headers = [], ?string $body = null): array {
+	private function request(string $method, string $url, array $headers = [], ?string $body = null, ?array $auth = null): array {
 		$ch = curl_init();
 		curl_setopt_array($ch, [
 			CURLOPT_URL => $url,
 			CURLOPT_CUSTOMREQUEST => $method,
 			CURLOPT_RETURNTRANSFER => true,
-			CURLOPT_USERPWD => $this->user . ':' . $this->password,
+			CURLOPT_USERPWD => $auth !== null ? $auth[0] . ':' . $auth[1] : $this->user . ':' . $this->password,
 			CURLOPT_TIMEOUT => 15,
 			CURLOPT_FOLLOWLOCATION => false,
 		]);

@@ -5,9 +5,8 @@ namespace OCA\FolderProtection\DAV;
 use OCA\DAV\Connector\Sabre\Node;
 use OCA\FolderProtection\ProtectionChecker;
 use OCA\FolderProtection\Service\DeleteGuardService;
+use OCA\FolderProtection\Service\EtagRefresher;
 use OCA\FolderProtection\Service\NotificationService;
-use OCP\Files\Cache\ICache;
-use OCP\Files\FileInfo;
 use OCP\IL10N;
 use Psr\Log\LoggerInterface;
 use Sabre\DAV\Exception;
@@ -43,28 +42,21 @@ class FolderProtected extends Exception {
 class ProtectionPlugin extends ServerPlugin {
 	use GroupFolderStorageTrait;
 
-	/**
-	 * Ceiling on how many entries a single touchSubtree() pass will re-etag.
-	 * This app exists to protect very large folders, and the walk costs one
-	 * cache query per directory, so an unbounded pass on a rejected DELETE
-	 * could stall the request. Beyond the ceiling the client keeps stale etags
-	 * for the deeper entries and those need a manual re-sync.
-	 */
-	private const TOUCH_SUBTREE_MAX_NODES = 10000;
-
 	private $protectionChecker;
 	private NotificationService $notificationService;
 	private $logger;
 	private $server;
 	private IL10N $l10n;
 	private DeleteGuardService $deleteGuard;
+	private EtagRefresher $etagRefresher;
 
-	public function __construct(ProtectionChecker $protectionChecker, NotificationService $notificationService, LoggerInterface $logger, IL10N $l10n, DeleteGuardService $deleteGuard) {
+	public function __construct(ProtectionChecker $protectionChecker, NotificationService $notificationService, LoggerInterface $logger, IL10N $l10n, DeleteGuardService $deleteGuard, EtagRefresher $etagRefresher) {
 		$this->protectionChecker = $protectionChecker;
 		$this->notificationService = $notificationService;
 		$this->logger = $logger;
 		$this->l10n = $l10n;
 		$this->deleteGuard = $deleteGuard;
+		$this->etagRefresher = $etagRefresher;
 	}
 
 	public function initialize(Server $server) {
@@ -204,7 +196,7 @@ class ProtectionPlugin extends ServerPlugin {
 					$this->logger->warning("FolderProtection DAV: Blocking bind in protected path: $candidate");
 					// Must throw an exception — returning false from beforeBind causes Sabre to
 					// still send 201, which confuses the desktop client into infinite retry loops.
-					$this->touchAncestors($uri);
+					$this->refreshForClients($this->parentUri(trim($uri, '/')) ?? '', false);
 					$this->setHeaders('create', $this->l10n->t('The folder "%s" is protected.', [$folderName]));
 					$this->sendProtectionNotification($candidate, 'create');
 					throw new FolderProtected($this->l10n->t('The folder "%s" is protected and cannot be created here.', [$folderName]));
@@ -235,10 +227,7 @@ class ProtectionPlugin extends ServerPlugin {
 				$hasProtectedChild = !$directlyProtected && $this->protectionChecker->hasProtectedDescendant($candidate);
 
 				if ($directlyProtected || $hasProtectedChild) {
-					$this->touchProtectedNode($uri);
-					if ($hasProtectedChild) {
-						$this->touchSubtree($uri);
-					}
+					$this->refreshForClients($uri, true);
 
 					$reason = $this->l10n->t('Protected by server policy');
 					if ($directlyProtected) {
@@ -310,6 +299,10 @@ class ProtectionPlugin extends ServerPlugin {
 		if ($allowed) {
 			return true;
 		}
+
+		// The user's client gets the content without the delete permission when it
+		// re-reads these folders; only this user's etags change (DeleteGuardService).
+		$this->deleteGuard->recordRefused($userId, $ancestors, $this->collectFolderChain($uri, !$stats['isFile']));
 
 		$folderName = basename($this->findVisibleRoot($uri, $ancestors[0]) ?? $ancestors[0]);
 		$msg = $this->l10n->t('Too many deletions in the protected folder "%s". Deleting there is paused.', [$folderName]);
@@ -406,7 +399,7 @@ class ProtectionPlugin extends ServerPlugin {
 					}
 				}
 
-				$this->touchProtectedNode($sourcePath);
+				$this->refreshForClients($sourcePath, false);
 
 				$reason = $this->l10n->t('Protected by server policy');
 				if ($directlyProtected) {
@@ -596,103 +589,21 @@ class ProtectionPlugin extends ServerPlugin {
 		}
 	}
 
-	private function touchProtectedNode(string $uri): void {
+	/**
+	 * After a refusal, makes the desktop clients re-read $uri's parent so that they learn
+	 * the item may not be deleted and restore it (see EtagRefresher). Only the item and
+	 * the folders above it get a new etag, never anything below, unless the admin turned
+	 * on the safety net for clients before 3.4.4 ($subtree).
+	 */
+	private function refreshForClients(string $uri, bool $subtree): void {
 		try {
 			$node = $this->server->tree->getNodeForPath($uri);
 			if ($node instanceof Node) {
-				$this->updateNodeCache($node);
-			}
-
-			$parentUri = dirname($uri);
-			if ($parentUri && $parentUri !== '.' && $parentUri !== $uri) {
-				try {
-					$parentNode = $this->server->tree->getNodeForPath($parentUri);
-					if ($parentNode instanceof Node) {
-						$this->updateNodeCache($parentNode);
-					}
-				} catch (\Exception $e) {
-					// Ignora erro no pai (pode ser a raiz ou inacessível)
-				}
+				$this->etagRefresher->refreshAfterRefusal($node->getFileInfo(), $subtree);
 			}
 		} catch (\Throwable $e) {
-			$this->logger->warning("FolderProtection DAV: Failed to touch node '$uri': " . $e->getMessage());
+			$this->logger->warning("FolderProtection DAV: could not refresh the etags of '$uri': " . $e->getMessage());
 		}
-	}
-
-	private function touchAncestors(string $uri): void {
-		$current = dirname($uri);
-		$depth = 0;
-		while ($current && $current !== '.' && $current !== '' && $depth < 6) {
-			$this->touchProtectedNode($current);
-			$parent = dirname($current);
-			if ($parent === $current) {
-				break;
-			}
-			$current = $parent;
-			$depth++;
-		}
-	}
-
-	/**
-	 * Give every entry below $uri a fresh etag and mtime.
-	 *
-	 * Only needed when a DELETE is refused because the folder *contains* a protected
-	 * descendant rather than being protected itself. By then the desktop client has
-	 * already removed the whole subtree locally, and it only re-downloads entries whose
-	 * etag differs from the one in its journal. touchProtectedNode() bumps just $uri and
-	 * its parent, so everything underneath still looks unchanged: the client reads the
-	 * missing files as a local deletion to propagate, retries DELETE, gets 403 again, and
-	 * parks the folder in a sync error that only a manual re-copy clears. Bumping the
-	 * subtree makes the client treat the contents as remote changes and pull them back.
-	 *
-	 * This runs only on a rejected DELETE — rare, and always user-initiated.
-	 */
-	private function touchSubtree(string $uri): void {
-		try {
-			$node = $this->server->tree->getNodeForPath($uri);
-			if (!$node instanceof Node) {
-				return;
-			}
-
-			$cache = $node->getFileInfo()->getStorage()->getCache();
-			$pending = [$node->getFileInfo()->getId()];
-			$touched = 0;
-
-			while ($pending !== [] && $touched < self::TOUCH_SUBTREE_MAX_NODES) {
-				foreach ($cache->getFolderContentsById(array_pop($pending)) as $entry) {
-					$this->updateCacheEntry($cache, $entry->getId());
-					$touched++;
-					if ($entry->getMimeType() === FileInfo::MIMETYPE_FOLDER) {
-						$pending[] = $entry->getId();
-					}
-				}
-			}
-
-			if ($pending !== []) {
-				$this->logger->warning(
-					"FolderProtection DAV: stopped touching '$uri' at " . self::TOUCH_SUBTREE_MAX_NODES
-					. ' entries; deeper ones keep their etag and may need a manual re-sync'
-				);
-			}
-		} catch (\Throwable $e) {
-			$this->logger->warning("FolderProtection DAV: Failed to touch subtree '$uri': " . $e->getMessage());
-		}
-	}
-
-	private function updateCacheEntry(ICache $cache, int $fileId): void {
-		$cache->update($fileId, [
-			'mtime' => time(),
-			'etag' => md5(uniqid((string)time(), true)),
-		]);
-	}
-
-	private function updateNodeCache(Node $node): void {
-		$info = $node->getFileInfo();
-		$newEtag = md5(uniqid((string)time(), true));
-		$info->getStorage()->getCache()->update($info->getId(), [
-			'mtime' => time(),
-			'etag' => $newEtag
-		]);
 	}
 
 	public function getPluginName() {

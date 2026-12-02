@@ -76,7 +76,7 @@ class LockPlugin extends ServerPlugin {
 			throw $e;
 		} catch (\Throwable $e) {
 			$this->logger->error('FolderProtection Lock: Error in beforeLock', ['error' => $e->getMessage()]);
-			throw new \Sabre\DAV\Exception\InternalServerError($this->l10n->t('The protection check failed.'));
+			throw new \Sabre\DAV\Exception($this->l10n->t('The protection check failed.'));
 		}
 	}
 
@@ -92,7 +92,7 @@ class LockPlugin extends ServerPlugin {
 			throw $e;
 		} catch (\Throwable $e) {
 			$this->logger->error('FolderProtection Lock: Error in beforeUnlock', ['error' => $e->getMessage()]);
-			throw new \Sabre\DAV\Exception\InternalServerError($this->l10n->t('The protection check failed.'));
+			throw new \Sabre\DAV\Exception($this->l10n->t('The protection check failed.'));
 		}
 	}
 

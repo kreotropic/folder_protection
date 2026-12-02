@@ -5,13 +5,10 @@ declare(strict_types=1);
 namespace OCA\FolderProtection\Service;
 
 use OCP\AppFramework\Utility\ITimeFactory;
-use OCP\Files\FileInfo;
-use OCP\Files\Folder;
 use OCP\Files\IRootFolder;
 use OCP\IAppConfig;
 use OCP\ICache;
 use OCP\ICacheFactory;
-use OCP\IDBConnection;
 use OCP\IGroupManager;
 use OCP\IMemcache;
 use OCP\IURLGenerator;
@@ -34,10 +31,11 @@ use Psr\Log\LoggerInterface;
  * So the guard counts, per user and per protected folder, the DELETEs of items inside
  * it (and their size). Past the configured limit it "trips":
  *  - further deletions there by that user are refused (403);
- *  - for that user the whole content is advertised without the delete permission and
- *    the folder's etags are refreshed, so the desktop client restores what Explorer
- *    removed instead of retrying the DELETE (it would retry at 25 s, 2 min, 10 min,
- *    then hourly, and succeed as soon as the trip ended);
+ *  - for that user the whole content is advertised without the delete permission, and
+ *    the folders on the path to each refused deletion get a new etag in that user's
+ *    PROPFIND answers only (see etagSaltFor()), so their desktop client re-reads them
+ *    and restores what Explorer removed instead of retrying the DELETE (it would retry
+ *    at 25 s, 2 min, 10 min, then hourly, and succeed as soon as the trip ended);
  *  - the user is notified with a "restore" action (trash items are restored as the
  *    logged-in user, so an admin cannot do it on their behalf), and admins with a
  *    "release" action.
@@ -48,25 +46,35 @@ use Psr\Log\LoggerInterface;
  */
 class DeleteGuardService {
 
-	public const TABLE = 'folder_protection_guard';
-
 	public const DEFAULT_MAX_ITEMS = 100;
 	public const DEFAULT_MAX_MB = 0;
 	public const DEFAULT_WINDOW_MINUTES = 10;
 	public const DEFAULT_BLOCK_HOURS = 24;
 
-	/** Same ceiling as ProtectionPlugin::TOUCH_SUBTREE_MAX_NODES, but folders only. */
-	private const TOUCH_MAX_FOLDERS = 10000;
+	/** Folders recorded per trip before it covers the whole protected folder (app config guard_dirs_max). */
+	public const DEFAULT_DIRS_MAX = 5000;
+	/** How long the folders of an ended trip keep their per-user etag. */
+	public const SALT_RETENTION_DAYS = 30;
+
+	/** Trip from 2.6.0, which re-tagged the protected tree for everyone. */
+	public const SALT_LEGACY = 0;
+	/** Only the recorded folders change for the stopped user. */
+	public const SALT_SELECTIVE = 1;
+	/** Every folder of the protected folder changes for the stopped user. */
+	public const SALT_WHOLE = 2;
+
+	private const REFUSED_DEDUPE_SECONDS = 30;
+	private const LISTED_DEDUPE_SECONDS = 600;
 
 	private const APP = 'folder_protection';
 
 	private ICache $cache;
 
-	/** @var array<string, list<array{id: int, path: string}>> per-request memo, by user */
-	private array $activeTrips = [];
+	/** @var array<string, array{trips: list<array{id: int, path: string, expires_at: int, ended_at: ?int, end_touch: ?int, salt_mode: int}>, dirs: array<int, array<int, array{0: int, 1: int}>>}> per-request memo, by user */
+	private array $states = [];
 
 	public function __construct(
-		private IDBConnection $db,
+		private GuardStore $store,
 		private ICacheFactory $cacheFactory,
 		private IAppConfig $appConfig,
 		private IUserSession $userSession,
@@ -211,32 +219,10 @@ class DeleteGuardService {
 	}
 
 	/**
-	 * Number of cache entries under a folder (files and folders, at any depth). One
-	 * indexed query (fs_storage_path_prefix), whatever the size of the tree.
+	 * Number of cache entries under a folder (files and folders, at any depth).
 	 */
 	public function countEntriesUnder(int $fileId): int {
-		$qb = $this->db->getQueryBuilder();
-		$qb->select('storage', 'path')
-			->from('filecache')
-			->where($qb->expr()->eq('fileid', $qb->createNamedParameter($fileId, \PDO::PARAM_INT)));
-		$result = $qb->executeQuery();
-		$row = $result->fetch();
-		$result->closeCursor();
-		if (!$row) {
-			return 0;
-		}
-
-		$qb = $this->db->getQueryBuilder();
-		$qb->select($qb->func()->count('*', 'n'))
-			->from('filecache')
-			->where($qb->expr()->eq('storage', $qb->createNamedParameter((int)$row['storage'], \PDO::PARAM_INT)))
-			->andWhere($qb->expr()->like('path', $qb->createNamedParameter(
-				$this->db->escapeLikeParameter((string)$row['path']) . '/%'
-			)));
-		$result = $qb->executeQuery();
-		$count = (int)($result->fetch()['n'] ?? 0);
-		$result->closeCursor();
-		return $count;
+		return $this->store->countEntriesUnder($fileId);
 	}
 
 	private function increment(string $key, int $step, int $ttl): void {
@@ -265,118 +251,297 @@ class DeleteGuardService {
 
 	private function trip(string $userId, string $path, ?string $visibleRoot, int $deletedCount, string $refusedItem, array $settings): void {
 		$now = $this->timeFactory->getTime();
+		$tripId = $this->store->insertTrip([
+			'user_id' => $userId,
+			'path' => $path,
+			'visible_root' => $visibleRoot,
+			'deleted_count' => $deletedCount,
+			'refused_item' => mb_substr($refusedItem, 0, 255),
+			'window_minutes' => $settings['windowMinutes'],
+			'tripped_at' => $now,
+			'expires_at' => $now + $settings['blockHours'] * 3600,
+			'salt_mode' => self::SALT_SELECTIVE,
+		]);
 
-		$qb = $this->db->getQueryBuilder();
-		$qb->insert(self::TABLE)
-			->values([
-				'user_id' => $qb->createNamedParameter($userId),
-				'path' => $qb->createNamedParameter($path),
-				'visible_root' => $qb->createNamedParameter($visibleRoot),
-				'deleted_count' => $qb->createNamedParameter($deletedCount, \PDO::PARAM_INT),
-				'refused_item' => $qb->createNamedParameter(mb_substr($refusedItem, 0, 255)),
-				'window_minutes' => $qb->createNamedParameter($settings['windowMinutes'], \PDO::PARAM_INT),
-				'tripped_at' => $qb->createNamedParameter($now, \PDO::PARAM_INT),
-				'expires_at' => $qb->createNamedParameter($now + $settings['blockHours'] * 3600, \PDO::PARAM_INT),
-			]);
-		$qb->executeStatement();
-		$tripId = $qb->getLastInsertId();
-
-		$this->forgetActiveTrips($userId);
+		$this->forgetState($userId);
 		$this->logger->warning('FolderProtection: mass deletion guard tripped', [
 			'app' => self::APP, 'user' => $userId, 'path' => $path, 'deleted' => $deletedCount,
 		]);
 
-		if ($visibleRoot !== null) {
-			$this->touchTree($userId, $visibleRoot);
-		}
+		// No etag is refreshed here: the caller records the refused deletion's folders
+		// (recordRefused()), and only this user's client sees their etags change.
 		$this->notifyTrip($tripId, $userId, $visibleRoot ?? basename($path), $deletedCount, $refusedItem, $settings);
 	}
 
 	// -------------------------------------------------------------------------
-	// Active trips
+	// Active trips and the user's etags
 	// -------------------------------------------------------------------------
 
 	/**
 	 * @param list<string> $protectedPaths
 	 */
 	public function isTrippedAny(string $userId, array $protectedPaths): bool {
-		foreach ($this->getActiveTrips($userId) as $trip) {
-			if (in_array($trip['path'], $protectedPaths, true)) {
-				return true;
-			}
-		}
-		return false;
+		return $this->tripsCovering($userId, $protectedPaths) !== [];
 	}
 
 	public function hasActiveTrips(string $userId): bool {
-		return $this->getActiveTrips($userId) !== [];
+		return $this->activeTrips($userId) !== [];
 	}
 
 	/**
-	 * Read on every PROPFIND node of the user, hence the per-request memo in front of
-	 * the distributed cache in front of the database.
+	 * Ids of the user's active trips on any of $protectedPaths.
 	 *
-	 * @return list<array{id: int, path: string}>
+	 * @param list<string> $protectedPaths
+	 * @return list<int>
 	 */
-	private function getActiveTrips(string $userId): array {
-		if (isset($this->activeTrips[$userId])) {
-			return $this->activeTrips[$userId];
-		}
-		$now = $this->timeFactory->getTime();
-		$cached = $this->cache->get('trips_' . md5($userId));
-		if (is_array($cached)) {
-			$trips = array_values(array_filter($cached, static fn (array $t): bool => $t['expires_at'] > $now));
-		} else {
-			$qb = $this->db->getQueryBuilder();
-			$qb->select('id', 'path', 'expires_at')
-				->from(self::TABLE)
-				->where($qb->expr()->eq('user_id', $qb->createNamedParameter($userId)))
-				->andWhere($qb->expr()->isNull('ended_at'))
-				->andWhere($qb->expr()->gt('expires_at', $qb->createNamedParameter($now, \PDO::PARAM_INT)));
-			$result = $qb->executeQuery();
-			$trips = [];
-			while ($row = $result->fetch()) {
-				$trips[] = ['id' => (int)$row['id'], 'path' => (string)$row['path'], 'expires_at' => (int)$row['expires_at']];
+	public function tripsCovering(string $userId, array $protectedPaths): array {
+		$ids = [];
+		foreach ($this->activeTrips($userId) as $trip) {
+			if (in_array($trip['path'], $protectedPaths, true)) {
+				$ids[] = $trip['id'];
 			}
-			$result->closeCursor();
-			$this->cache->set('trips_' . md5($userId), $trips, 60);
 		}
-		return $this->activeTrips[$userId] = $trips;
+		return $ids;
 	}
 
-	private function forgetActiveTrips(string $userId): void {
-		unset($this->activeTrips[$userId]);
-		$this->cache->remove('trips_' . md5($userId));
+	/**
+	 * Whether any folder's etag may differ for this user. One cache read per request
+	 * for everybody else, as before 2.6.1.
+	 */
+	public function hasEtagSalts(string $userId): bool {
+		return $this->getState($userId)['trips'] !== [];
+	}
+
+	/**
+	 * What to mix into the etag of a folder in the PROPFIND answers to this user, or null
+	 * to leave it alone.
+	 *
+	 * The desktop client only re-reads a folder whose etag changed, and takes the delete
+	 * permission of its content from that listing. Changing the etag in the file cache
+	 * would make every client of every user of a Team folder re-read it (2.6.0 did that
+	 * for whole trees, twice per trip). The trip is about one user, so only their answers
+	 * change: during the trip, the folders on the path to a refused deletion (their client
+	 * learns that the content may not be deleted and restores it); at the end, those and
+	 * the folders that were listed to them during the trip (their client gets the delete
+	 * permission back). Only folders: a file's etag also comes back with GET, and a
+	 * different one there would make the client download it again and again.
+	 *
+	 * @param callable(): list<string> $protectedPathsOfNode the protected folders containing the node, itself included
+	 */
+	public function etagSaltFor(string $userId, int $fileId, callable $protectedPathsOfNode): ?string {
+		$state = $this->getState($userId);
+		$protectedPaths = null;
+		$inside = static function (string $tripPath) use (&$protectedPaths, $protectedPathsOfNode): bool {
+			$protectedPaths ??= $protectedPathsOfNode();
+			return in_array($tripPath, $protectedPaths, true);
+		};
+
+		$parts = [];
+		foreach ($state['trips'] as $trip) {
+			$salt = $this->saltOf($trip, $state['dirs'][$fileId][$trip['id']] ?? null, static fn (): bool => $inside($trip['path']));
+			if ($salt !== null) {
+				$parts[] = $salt;
+			}
+		}
+		return $parts === [] ? null : implode(';', $parts);
+	}
+
+	/**
+	 * @param array{id: int, path: string, expires_at: int, ended_at: ?int, end_touch: ?int, salt_mode: int} $trip
+	 * @param array{0: int, 1: int}|null $dir kind and touched_at when the folder is recorded for the trip
+	 * @param callable(): bool $insideTrip whether the folder is the protected folder or inside it
+	 */
+	private function saltOf(array $trip, ?array $dir, callable $insideTrip): ?string {
+		$id = $trip['id'];
+		$wholeFolder = $trip['salt_mode'] === self::SALT_WHOLE;
+		if ($trip['ended_at'] !== null && $trip['end_touch'] === 1) {
+			$coversAll = $wholeFolder || $trip['salt_mode'] === self::SALT_LEGACY;
+			return ($dir !== null || ($coversAll && $insideTrip())) ? "fp$id:e{$trip['ended_at']}" : null;
+		}
+		// Active, or ended without changing anything (--no-touch, or ended before 2.6.1
+		// or by hand): keep what the user saw during the trip.
+		if ($wholeFolder) {
+			return ($dir !== null || $insideTrip()) ? "fp$id:all" : null;
+		}
+		return ($dir !== null && $dir[0] === GuardStore::KIND_REFUSED) ? "fp$id:{$dir[1]}" : null;
+	}
+
+	/**
+	 * Records the folders of a deletion the guard refused: the refused item when it is a
+	 * folder, its parent and every folder above up to the user's root. The user's client
+	 * then re-reads exactly that path, sees the content without the delete permission and
+	 * restores what was deleted locally.
+	 *
+	 * @param list<string> $protectedAncestors protected folders containing the item, nearest first
+	 * @param list<int> $chain file ids of those folders
+	 */
+	public function recordRefused(string $userId, array $protectedAncestors, array $chain): void {
+		if ($chain === []) {
+			return;
+		}
+		$trip = $this->findActiveTrip($userId, $protectedAncestors);
+		if ($trip === null) {
+			// A parallel DELETE may have created the trip after this request read them.
+			$this->forgetState($userId);
+			$trip = $this->findActiveTrip($userId, $protectedAncestors);
+		}
+		// Without a trip yet, the client's next attempt at this DELETE comes back here.
+		if ($trip === null || $trip['salt_mode'] === self::SALT_WHOLE) {
+			return;
+		}
+		// The client sends many DELETEs from the same folder at once: one record is enough.
+		$dedupe = 'refused_' . $trip['id'] . '_' . md5(implode(',', $chain));
+		if ($this->cache instanceof IMemcache && !$this->cache->add($dedupe, 1, self::REFUSED_DEDUPE_SECONDS)) {
+			return;
+		}
+		if (!$this->hasRoomFor($trip, $userId, count($chain))) {
+			return;
+		}
+		$this->store->addDirs($trip['id'], $chain, GuardStore::KIND_REFUSED, $this->timeFactory->getTime());
+		$this->forgetState($userId);
+	}
+
+	/**
+	 * Records a folder (with the folders above it) whose content was listed to the user
+	 * without the delete permission because of a trip. Their client stored that, so it
+	 * must re-read the folder when the trip ends. Does not change anything until then.
+	 *
+	 * @param list<int> $tripIds
+	 * @param list<int> $chain file ids, the listed folder first
+	 */
+	public function recordListed(string $userId, array $tripIds, array $chain): void {
+		if ($chain === []) {
+			return;
+		}
+		$state = $this->getState($userId);
+		foreach ($state['trips'] as $trip) {
+			if (!in_array($trip['id'], $tripIds, true) || $trip['ended_at'] !== null || $trip['salt_mode'] === self::SALT_WHOLE) {
+				continue;
+			}
+			if (isset($state['dirs'][$chain[0]][$trip['id']])) {
+				continue;
+			}
+			$dedupe = 'listed_' . $trip['id'] . '_' . $chain[0];
+			if ($this->cache instanceof IMemcache && !$this->cache->add($dedupe, 1, self::LISTED_DEDUPE_SECONDS)) {
+				continue;
+			}
+			if ($this->hasRoomFor($trip, $userId, count($chain))) {
+				$this->store->addDirs($trip['id'], $chain, GuardStore::KIND_LISTED, 0);
+			}
+		}
+	}
+
+	/**
+	 * Past guard_dirs_max folders the trip stops recording and covers every folder of
+	 * the protected folder instead, still for this user only: their client re-reads it
+	 * all once, which beats a table without bounds.
+	 */
+	private function hasRoomFor(array $trip, string $userId, int $adding): bool {
+		$max = $this->appConfig->getValueInt(self::APP, 'guard_dirs_max', self::DEFAULT_DIRS_MAX);
+		$recorded = $this->store->countDirs([$trip['id']])[$trip['id']] ?? 0;
+		if ($recorded + $adding <= $max) {
+			return true;
+		}
+		$this->store->setSaltMode($trip['id'], self::SALT_WHOLE);
+		$this->forgetState($userId);
+		$this->logger->warning("FolderProtection: guard trip {$trip['id']} would record more than $max folders ($recorded recorded, $adding more); the client of '$userId' re-reads the whole protected folder '{$trip['path']}' instead", ['app' => self::APP]);
+		return false;
+	}
+
+	/**
+	 * @param list<string> $protectedPaths
+	 * @return array{id: int, path: string, expires_at: int, ended_at: ?int, end_touch: ?int, salt_mode: int}|null
+	 */
+	private function findActiveTrip(string $userId, array $protectedPaths): ?array {
+		foreach ($this->activeTrips($userId) as $trip) {
+			if (in_array($trip['path'], $protectedPaths, true)) {
+				return $trip;
+			}
+		}
+		return null;
+	}
+
+	/**
+	 * @return list<array{id: int, path: string, expires_at: int, ended_at: ?int, end_touch: ?int, salt_mode: int}>
+	 */
+	private function activeTrips(string $userId): array {
+		$now = $this->timeFactory->getTime();
+		return array_values(array_filter(
+			$this->getState($userId)['trips'],
+			static fn (array $t): bool => $t['ended_at'] === null && $t['expires_at'] > $now,
+		));
+	}
+
+	/**
+	 * The user's trips that still decide what they see (active, waiting for the job, or
+	 * ended less than SALT_RETENTION_DAYS ago) and their recorded folders. Read for every
+	 * PROPFIND node of the user, hence the per-request memo in front of the distributed
+	 * cache in front of the database.
+	 *
+	 * @return array{trips: list<array{id: int, path: string, expires_at: int, ended_at: ?int, end_touch: ?int, salt_mode: int}>, dirs: array<int, array<int, array{0: int, 1: int}>>}
+	 */
+	private function getState(string $userId): array {
+		if (isset($this->states[$userId])) {
+			return $this->states[$userId];
+		}
+		$cached = $this->cache->get('state_' . md5($userId));
+		if (is_array($cached) && isset($cached['trips'], $cached['dirs'])) {
+			return $this->states[$userId] = $cached;
+		}
+
+		$trips = [];
+		$since = $this->timeFactory->getTime() - self::SALT_RETENTION_DAYS * 86400;
+		foreach ($this->store->tripsOfUser($userId, $since) as $row) {
+			$trips[] = [
+				'id' => (int)$row['id'],
+				'path' => (string)$row['path'],
+				'expires_at' => (int)$row['expires_at'],
+				'ended_at' => $row['ended_at'] !== null ? (int)$row['ended_at'] : null,
+				'end_touch' => isset($row['end_touch']) ? (int)$row['end_touch'] : null,
+				'salt_mode' => (int)($row['salt_mode'] ?? self::SALT_LEGACY),
+			];
+		}
+		$dirs = [];
+		if ($trips !== []) {
+			foreach ($this->store->dirsOfTrips(array_column($trips, 'id')) as $dir) {
+				$dirs[$dir['file_id']][$dir['trip_id']] = [$dir['kind'], $dir['touched_at']];
+			}
+		}
+		$state = ['trips' => $trips, 'dirs' => $dirs];
+		$this->cache->set('state_' . md5($userId), $state, 60);
+		return $this->states[$userId] = $state;
+	}
+
+	private function forgetState(string $userId): void {
+		unset($this->states[$userId]);
+		$this->cache->remove('state_' . md5($userId));
 	}
 
 	/**
 	 * Active trips of every user, for the admin page.
 	 */
 	public function listActiveTrips(): array {
-		$qb = $this->db->getQueryBuilder();
-		$qb->select('*')
-			->from(self::TABLE)
-			->where($qb->expr()->isNull('ended_at'))
-			->andWhere($qb->expr()->gt('expires_at', $qb->createNamedParameter($this->timeFactory->getTime(), \PDO::PARAM_INT)))
-			->orderBy('tripped_at', 'DESC');
-		$result = $qb->executeQuery();
-		$trips = [];
-		while ($row = $result->fetch()) {
-			$trips[] = $this->formatTrip($row);
+		return array_map(fn (array $row): array => $this->formatTrip($row), $this->store->listActiveTrips($this->timeFactory->getTime()));
+	}
+
+	/**
+	 * Trips for occ folder-protection:guard:list, with the number of recorded folders.
+	 *
+	 * @return list<array<string, mixed>>
+	 */
+	public function listTrips(bool $all): array {
+		$rows = $all ? $this->store->listTrips(100) : $this->store->listActiveTrips($this->timeFactory->getTime());
+		$trips = array_map(fn (array $row): array => $this->formatTrip($row), $rows);
+		$counts = $trips === [] ? [] : $this->store->countDirs(array_column($trips, 'id'));
+		foreach ($trips as &$trip) {
+			$trip['folders'] = $counts[$trip['id']] ?? 0;
 		}
-		$result->closeCursor();
 		return $trips;
 	}
 
 	public function getTrip(int $id): ?array {
-		$qb = $this->db->getQueryBuilder();
-		$qb->select('*')
-			->from(self::TABLE)
-			->where($qb->expr()->eq('id', $qb->createNamedParameter($id, \PDO::PARAM_INT)));
-		$result = $qb->executeQuery();
-		$row = $result->fetch();
-		$result->closeCursor();
-		return $row ? $this->formatTrip($row) : null;
+		$row = $this->store->getTrip($id);
+		return $row !== null ? $this->formatTrip($row) : null;
 	}
 
 	private function formatTrip(array $row): array {
@@ -393,7 +558,10 @@ class DeleteGuardService {
 			'trippedAt' => (int)$row['tripped_at'],
 			'expiresAt' => (int)$row['expires_at'],
 			'endedAt' => $row['ended_at'] !== null ? (int)$row['ended_at'] : null,
+			'endedBy' => isset($row['ended_by']) ? (string)$row['ended_by'] : null,
 			'restoredAt' => $row['restored_at'] !== null ? (int)$row['restored_at'] : null,
+			'saltMode' => (int)($row['salt_mode'] ?? self::SALT_LEGACY),
+			'endTouch' => isset($row['end_touch']) ? (int)$row['end_touch'] : null,
 		];
 	}
 
@@ -401,63 +569,110 @@ class DeleteGuardService {
 	// Ending a trip
 	// -------------------------------------------------------------------------
 
-	public function release(int $id, string $releasedBy): bool {
+	/**
+	 * @param bool $touch false leaves every etag the user sees as it is (occ guard:end --no-touch)
+	 */
+	public function release(int $id, string $releasedBy, bool $touch = true): bool {
 		$trip = $this->getTrip($id);
 		if ($trip === null || $trip['endedAt'] !== null) {
 			return false;
 		}
-		$this->end($trip, $releasedBy);
+		$this->end($trip, $releasedBy, $touch);
 		return true;
 	}
 
 	/**
-	 * Closes the trips whose time ran out. Run by the background job.
+	 * For a trip that already ended (by the background job, by hand in the database, or
+	 * with --no-touch): clears the admins' notifications, which an end in the database
+	 * leaves behind, and, unless $touch is false, gives the user's client the end-of-trip
+	 * etags if it never got them.
+	 *
+	 * @return bool whether the user's etags change
+	 */
+	public function finishEnded(array $trip, bool $touch): bool {
+		$this->dismissAdminNotifications($trip['id']);
+		if (!$touch || $trip['endTouch'] === 1) {
+			return false;
+		}
+		$this->store->setEndTouch($trip['id'], 1);
+		$this->prepareEndSalt($trip);
+		$this->forgetState($trip['userId']);
+		return true;
+	}
+
+	/**
+	 * Closes the trips whose time ran out and forgets the folders of the trips that
+	 * ended long ago. Run by the background job.
 	 */
 	public function endExpiredTrips(): int {
-		$qb = $this->db->getQueryBuilder();
-		$qb->select('*')
-			->from(self::TABLE)
-			->where($qb->expr()->isNull('ended_at'))
-			->andWhere($qb->expr()->lte('expires_at', $qb->createNamedParameter($this->timeFactory->getTime(), \PDO::PARAM_INT)));
-		$result = $qb->executeQuery();
-		$rows = [];
-		while ($row = $result->fetch()) {
-			$rows[] = $this->formatTrip($row);
+		$rows = $this->store->listExpiredTrips($this->timeFactory->getTime());
+		foreach ($rows as $row) {
+			$this->end($this->formatTrip($row), null, true);
 		}
-		$result->closeCursor();
 
-		foreach ($rows as $trip) {
-			$this->end($trip, null);
+		$before = $this->timeFactory->getTime() - self::SALT_RETENTION_DAYS * 86400;
+		foreach ($this->store->purgeDirs($before) as $userId) {
+			$this->forgetState($userId);
 		}
 		return count($rows);
 	}
 
 	/**
-	 * While tripped, the user's client stored the content without the delete
-	 * permission. Refresh the etags again so it re-reads the permissions; otherwise
-	 * it would keep restoring what the user deletes until something else changes.
+	 * While tripped, the user's client stored the content it re-read without the delete
+	 * permission. With $touch the recorded folders get a new etag for this user, so the
+	 * client re-reads them and gets the permission back; otherwise it would keep
+	 * restoring what the user deletes there until something else changes. Nothing is
+	 * written to the file cache, so nobody else's client re-reads anything.
 	 */
-	private function end(array $trip, ?string $endedBy): void {
-		$qb = $this->db->getQueryBuilder();
-		$qb->update(self::TABLE)
-			->set('ended_at', $qb->createNamedParameter($this->timeFactory->getTime(), \PDO::PARAM_INT))
-			->set('ended_by', $qb->createNamedParameter($endedBy))
-			->where($qb->expr()->eq('id', $qb->createNamedParameter($trip['id'], \PDO::PARAM_INT)));
-		$qb->executeStatement();
+	private function end(array $trip, ?string $endedBy, bool $touch): void {
+		$this->store->endTrip($trip['id'], $this->timeFactory->getTime(), $endedBy, $touch ? 1 : 0);
 
 		// Nothing left to release: drop the admins' notifications.
+		$this->dismissAdminNotifications($trip['id']);
+
+		$this->resetCounters($trip['userId'], $trip['path'], max($trip['windowMinutes'], $this->getSettings()['windowMinutes']));
+		if ($touch) {
+			$this->prepareEndSalt($trip);
+		}
+		$this->forgetState($trip['userId']);
+	}
+
+	/**
+	 * A trip that covers the whole protected folder (2.6.0 trips, and trips that had too
+	 * many folders to record) needs the path from the user's root down to that folder
+	 * recorded too, or their client would not walk down to it.
+	 */
+	private function prepareEndSalt(array $trip): void {
+		$wholeFolder = in_array($trip['saltMode'], [self::SALT_LEGACY, self::SALT_WHOLE], true);
+		if ($wholeFolder && $trip['visibleRoot'] !== null && $this->userManager->userExists($trip['userId'])) {
+			try {
+				$node = $this->rootFolder->getUserFolder($trip['userId'])->get($trip['visibleRoot']);
+				$chain = [];
+				for ($depth = 0; $depth < 100; $depth++) {
+					$chain[] = $node->getId();
+					if ($node->getPath() === '/' . $trip['userId'] . '/files') {
+						break;
+					}
+					$node = $node->getParent();
+				}
+				$this->store->addDirs($trip['id'], $chain, GuardStore::KIND_LISTED, 0);
+			} catch (\Throwable $e) {
+				$this->logger->warning("FolderProtection: guard trip {$trip['id']} could not find '{$trip['visibleRoot']}' for '{$trip['userId']}': " . $e->getMessage(), ['app' => self::APP]);
+			}
+		}
+		$recorded = $this->store->countDirs([$trip['id']])[$trip['id']] ?? 0;
+		$this->logger->info($wholeFolder
+			? "FolderProtection: guard trip {$trip['id']} ended; the client of '{$trip['userId']}' re-reads the whole protected folder '{$trip['path']}' once"
+			: "FolderProtection: guard trip {$trip['id']} ended; the client of '{$trip['userId']}' re-reads $recorded folders", ['app' => self::APP]);
+	}
+
+	private function dismissAdminNotifications(int $tripId): void {
 		$this->notificationManager->markProcessed(
 			$this->notificationManager->createNotification()
 				->setApp(self::APP)
-				->setObject('guard_trip', (string)$trip['id'])
+				->setObject('guard_trip', (string)$tripId)
 				->setSubject('guard_tripped_admin')
 		);
-
-		$this->forgetActiveTrips($trip['userId']);
-		$this->resetCounters($trip['userId'], $trip['path'], max($trip['windowMinutes'], $this->getSettings()['windowMinutes']));
-		if ($trip['visibleRoot'] !== null && $this->userManager->userExists($trip['userId'])) {
-			$this->touchTree($trip['userId'], $trip['visibleRoot']);
-		}
 	}
 
 	// -------------------------------------------------------------------------
@@ -511,11 +726,7 @@ class DeleteGuardService {
 			}
 		}
 
-		$qb = $this->db->getQueryBuilder();
-		$qb->update(self::TABLE)
-			->set('restored_at', $qb->createNamedParameter($this->timeFactory->getTime(), \PDO::PARAM_INT))
-			->where($qb->expr()->eq('id', $qb->createNamedParameter($trip['id'], \PDO::PARAM_INT)));
-		$qb->executeStatement();
+		$this->store->markRestored($trip['id'], $this->timeFactory->getTime());
 
 		$this->notificationManager->markProcessed(
 			$this->notificationManager->createNotification()
@@ -531,38 +742,6 @@ class DeleteGuardService {
 	// -------------------------------------------------------------------------
 	// Helpers
 	// -------------------------------------------------------------------------
-
-	/**
-	 * New etags for every folder under $visibleRoot (files keep theirs: the client
-	 * re-lists a folder whose etag changed and takes the children's permissions from
-	 * that listing) and for its ancestors, so the change is visible from the sync root.
-	 */
-	private function touchTree(string $userId, string $visibleRoot): void {
-		try {
-			$node = $this->rootFolder->getUserFolder($userId)->get($visibleRoot);
-			if (!$node instanceof Folder) {
-				return;
-			}
-			$storage = $node->getStorage();
-			$cache = $storage->getCache();
-			$pending = [$node->getId()];
-			$touched = 0;
-			while ($pending !== [] && $touched < self::TOUCH_MAX_FOLDERS) {
-				$id = array_pop($pending);
-				$cache->update($id, ['etag' => md5(uniqid((string)$id, true))]);
-				$touched++;
-				foreach ($cache->getFolderContentsById($id, FileInfo::MIMETYPE_FOLDER) as $entry) {
-					$pending[] = $entry->getId();
-				}
-			}
-			if ($pending !== []) {
-				$this->logger->warning("FolderProtection: guard stopped refreshing etags under '$visibleRoot' at " . self::TOUCH_MAX_FOLDERS . ' folders', ['app' => self::APP]);
-			}
-			$storage->getPropagator()->propagateChange($node->getInternalPath(), $this->timeFactory->getTime());
-		} catch (\Throwable $e) {
-			$this->logger->warning("FolderProtection: guard could not refresh etags under '$visibleRoot': " . $e->getMessage(), ['app' => self::APP]);
-		}
-	}
 
 	private function notifyTrip(int $tripId, string $userId, string $folder, int $deletedCount, string $refusedItem, array $settings): void {
 		$params = [
