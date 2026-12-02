@@ -1,5 +1,67 @@
 # Changelog
 
+## [2.6.1] - 2026-12-02
+
+Recommended for every 2.6.0 installation, urgently where the mass deletion guard is
+enabled and Team folders or shared folders are in use.
+
+### Fixed
+- **The mass deletion guard could make the server unreachable.** When the guard stopped
+  a user, 2.6.0 gave a new etag (the value desktop clients compare to decide what to
+  re-read) to every folder of the protected folder, up to 10 000, and did it again when
+  the stop ended, by an admin's Release or after the configured hours. An etag is stored
+  once per folder, not per user: in a Team folder or a shared folder, the desktop client
+  of every member re-read the whole tree at the same time, twice per stop. On a server
+  with about 200 users this kept PHP-FPM saturated with PROPFIND requests for about
+  20 minutes. Now the guard writes no etag at all. The user who was stopped gets
+  different etags in the answers to them only, and only for the folders on the path to
+  a deletion that was refused (when the stop ends, also for the folders their client
+  listed in the meantime). Their desktop client still restores what it deleted locally;
+  no other client re-reads anything.
+- **Refusing to delete a folder that contains a protected folder changed everything
+  below it.** Up to 10 000 files and folders below it got a new etag and a new
+  modification time, so every client of every user of that storage downloaded those
+  files again, and the Files app showed them as just modified. Now only the refused
+  folder and the folders above it get a new etag, and no modification time changes.
+  Refused moves and folder creations no longer change modification times either.
+- After a refused deletion, the new etag did not reach the folders above, so desktop
+  clients syncing from higher up did not notice it and kept retrying the deletion.
+- An internal error in the WebDAV lock checks named a class that does not exist, so it
+  failed with a different error than intended.
+
+### Added
+- `occ folder-protection:guard:list [--all]` lists the guard's stops with their IDs, which
+  the admin page does not show.
+- `occ folder-protection:guard:end <id> [--no-touch]` (also `folder_protection:guard:end`)
+  ends a stop, like the Release button. On a stop that was already ended, for example in
+  the database by hand, it dismisses the admins' notification that was left behind and
+  makes the stopped user's desktop client re-read the folders it saw during the stop.
+  With `--no-touch` no etag changes at all; that user's client may then keep restoring
+  what they delete in those folders until the folders change.
+- App settings without a page (`occ config:app:set folder_protection <key> --value=<n> --type=integer`):
+  - `guard_dirs_max` (default 5000): folders recorded per stop. Past it, the stopped
+    user's client re-reads the whole protected folder once instead, and a warning with
+    the counts is logged.
+  - `subtree_touch_max_nodes` (default 0, off): for desktop clients older than 3.4.4,
+    which restore a protected folder deleted locally but not its content. When set, a
+    refused deletion also gives up to that many entries below the folder a new etag,
+    with a warning in the log every time. Every client of every user of the storage
+    then downloads those files again, so leave it off unless such clients exist.
+
+### Changed
+- Folder listings cost much less. For every listed file and folder the app read the
+  cache about six times; it now reads it twice per request, whatever the size of the
+  listing. A listing of 1000 items in a Team folder with 50 protected folders went from
+  about 2.9 s to 0.56 s, the same as without the app.
+
+### Upgrading
+- A stop that is active during the upgrade was started by 2.6.0, which already
+  re-tagged its folder for everyone. When it ends, the stopped user's desktop client
+  re-reads that protected folder once (that user only).
+- If you ended a stop in the database, run `occ folder-protection:guard:list --all` and
+  `occ folder-protection:guard:end <id>` for it: the admins' notification goes away, and
+  the user's client stops restoring what they delete in that folder.
+
 ## [2.6.0] - 2026-11-29
 
 ### Added

@@ -63,7 +63,22 @@ php occ folder-protection:check "/files/important"
 
 # Clear notification rate-limit cache (useful after testing)
 php occ folder-protection:clear-notifications
+
+# Mass deletion guard: list the stops (add --all for ended ones), end one
+php occ folder-protection:guard:list
+php occ folder-protection:guard:end 12
+# ... without changing any etag (the user's client is not told to re-read anything)
+php occ folder-protection:guard:end 12 --no-touch
 ```
+
+### App settings without a page
+
+| Key | Default | What it does |
+|---|---|---|
+| `guard_dirs_max` | 5000 | Folders the mass deletion guard records per stop, so that only the stopped user's desktop client re-reads them. Past it, that client re-reads the whole protected folder once. |
+| `subtree_touch_max_nodes` | 0 (off) | For desktop clients older than 3.4.4 only: when a deletion of a protected folder is refused, also give up to that many entries below it a new etag, so that those clients restore the content too. Every client of every user of the storage downloads them again. |
+
+Set them with `php occ config:app:set folder_protection <key> --value=<n> --type=integer`.
 
 ### Team folders
 If the [Team folders](https://github.com/nextcloud/groupfolders) app (formerly Group folders) is installed, the "Add folder protection" dialog shows a **Team folders** tab where you can protect any team folder without being a member of it.
