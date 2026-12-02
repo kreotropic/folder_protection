@@ -12,6 +12,7 @@ It exists for working on the app, not for running it.
 |---|---|
 | `nc-instance.sh` | `up` / `test` / `down` / `ls` for one disposable Nextcloud instance per supported version. |
 | `docker-compose.nc.yml` | The instance itself (Nextcloud + MariaDB + Redis), parameterised by `NC_VERSION` / `NC_PORT`. Not meant to be run by hand. |
+| `propfind-cost.sh` | What the app adds to a PROPFIND listing: time, Redis commands and SQL queries per node, with the app enabled and disabled. |
 
 ## Checking the app against a Nextcloud version
 
@@ -100,6 +101,40 @@ likely to differ between Nextcloud versions — the browser column above was che
 by driving a real Chromium against each instance, and that script is not in this
 repo. Check it by hand (or script it) before widening the range.
 
+## Measuring what the app adds to a PROPFIND
+
+Every desktop client lists folders with PROPFIND, and the app answers for each listed
+node (is it protected, does it contain a protected folder, is its user stopped by the
+mass deletion guard). A cost per node multiplies by the size of the folders and by the
+number of clients, which is what turns a burst of re-reads into an outage.
+
+```bash
+FP_PASSWORD=folderprot-nc35-verify \
+FP_APP_CONTAINER=folderprot-nc35-app FP_REDIS_CONTAINER=folderprot-nc35-redis \
+build/propfind-cost.sh --compare /fp_bench_home /team/fp_bench
+```
+
+It sends `Depth: 1` PROPFINDs with the properties the desktop client asks for, takes the
+median of `FP_RUNS` (20), counts Redis commands during one request with `MONITOR` (and
+how many are this app's keys) and SQL queries with Nextcloud's `query_log_file`, then
+does the same with the app disabled and prints the difference per node. The folders
+must exist; the numbers below used 900 files and 100 folders in each, created on disk
+and indexed with `occ files:scan` / `occ groupfolders:scan`, and 50 protections.
+
+Measured on 2026-12-02 on `folderprot-nc35` (NC 35.0.0, PHP 8.5, MariaDB, Redis in a
+container on the same host), listing 1001 nodes:
+
+| | home folder | Team folder | app's Redis commands |
+|---|---|---|---|
+| app disabled | 549–556 ms | 561–574 ms | 0 |
+| 2.6.0, 5 protections | 2158 ms (+1.6 ms/node) | 2312 ms (+1.75 ms/node) | 6 per node |
+| 2.6.0, 50 protections | 2744 ms (+2.2 ms/node) | 2945 ms (+2.4 ms/node) | 6 per node |
+| 2.6.1, 50 protections | 567 ms (+0.02 ms/node) | 558 ms (+0.00 ms/node) | 2 per request |
+| 2.6.1, user stopped by the guard | | 591 ms (+0.03 ms/node) | 3 per request |
+
+The app's SQL queries did not change with the size of the listing in either version.
+With Redis on another host each of 2.6.0's commands also paid a network round trip.
+
 ## Why the compose includes Redis
 
 `ProtectionChecker` caches through `ICacheFactory::createDistributed()`. With no
@@ -107,9 +142,9 @@ distributed backend configured that falls back to `memcache.local`, which in the
 Docker image is APCu — and **APCu is not shared between the CLI and Apache**. The
 consequence is not a slow cache but a wrong one: `occ folder-protection:protect`
 invalidates the cache in the CLI process, the web process never sees it, and the
-protection silently does nothing for up to 300 seconds (`isProtected()` caches
-negative results for that long, and any earlier PROPFIND or MKCOL on the path
-will have populated it).
+protection silently does nothing for up to 300 seconds (the list of protected
+folders is cached for that long, and any earlier PROPFIND or MKCOL will have
+populated it).
 
 This is worth knowing beyond the test rig: **on a production instance without
 `memcache.distributed`, protections added from the command line do not take

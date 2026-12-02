@@ -113,8 +113,9 @@ class ProtectionCheckerTest extends TestCase {
 	// -------------------------------------------------------------------------
 
 	public function testIsProtectedCacheMiss_FoundInDB(): void {
-		$checker = $this->checkerWithRows([['id' => 1]]);
+		$checker = $this->checkerWithRows([['path' => '/files/folder']]);
 		$this->assertTrue($checker->isProtected('/files/folder'));
+		$this->assertTrue($checker->isProtected('files/folder/'), 'Compared normalised');
 	}
 
 	public function testIsProtectedCacheMiss_NotInDB(): void {
@@ -123,10 +124,9 @@ class ProtectionCheckerTest extends TestCase {
 	}
 
 	public function testIsProtectedCacheHit_ReturnsWithoutDB(): void {
-		// Prime the cache manually — DB would return empty, but the cache says "1"
+		// Prime the cache manually: the DB is never asked
 		$path = '/files/folder';
-		$cacheKey = 'protected_' . md5($path);
-		$this->cache->set($cacheKey, 1);
+		$this->cache->set('all_protected_folders', json_encode([$path]));
 
 		$db = $this->createMock(IDBConnection::class);
 		$db->expects($this->never())->method('getQueryBuilder');
@@ -141,17 +141,15 @@ class ProtectionCheckerTest extends TestCase {
 
 	public function testParentProtected_DirectMatch(): void {
 		// /files/folder is protected — the path itself should be caught
-		$this->cache->set('protected_' . md5('/files/folder'), 1);
+		$this->cache->set('all_protected_folders', json_encode(['/files/folder']));
 		$checker = new ProtectionChecker($this->createMock(IDBConnection::class), $this->cacheFactory);
 		$this->assertTrue($checker->isProtectedOrParentProtected('/files/folder'));
 	}
 
 	public function testParentProtected_ParentIsProtected(): void {
 		// /files/folder is protected — a child should also return true.
-		// The initial check for the full path is a cache miss (DB returns empty),
-		// then the loop finds /files/folder in the cache.
-		$this->cache->set('protected_' . md5('/files/folder'), 1);
-		$checker = $this->checkerWithRows([]); // DB returns nothing (path not in DB)
+		$this->cache->set('all_protected_folders', json_encode(['/files/folder']));
+		$checker = $this->checkerWithRows([]); // never asked: the list is cached
 		$this->assertTrue($checker->isProtectedOrParentProtected('/files/folder/child/deep.txt'));
 	}
 
@@ -161,38 +159,39 @@ class ProtectionCheckerTest extends TestCase {
 		$this->assertFalse($checker->isProtectedOrParentProtected('/files/folder/child'));
 	}
 
-	public function testParentProtected_NoDuplicateCheckOfFullPath(): void {
-		// Bug 6 fix: the loop should NOT re-check the full path (it was already
-		// checked at the start). We verify by counting DB calls: for path /a/b/c,
-		// we expect exactly 3 calls (the initial check + /a + /a/b), NOT 4.
-		$callCount = 0;
-
-		$result = $this->createMock(IResult::class);
-		$result->method('fetch')->willReturnCallback(function () use (&$callCount) {
-			$callCount++;
-			return false; // not protected
-		});
-		$result->method('closeCursor')->willReturn(true);
-
-		$expr = $this->createMock(IExpressionBuilder::class);
-		$expr->method('eq')->willReturn('1=1');
-
-		$qb = $this->createMock(IQueryBuilder::class);
-		$qb->method('select')->willReturnSelf();
-		$qb->method('from')->willReturnSelf();
-		$qb->method('where')->willReturnSelf();
-		$qb->method('createNamedParameter')->willReturnArgument(0);
-		$qb->method('expr')->willReturn($expr);
-		$qb->method('executeQuery')->willReturn($result);
-
+	public function testAWholeRequestReadsTheProtectedListOnce(): void {
+		// PROPFIND asks about every listed node several times (path formats, two plugins):
+		// one cache read per request, not several per node.
+		$cache = new class extends ArrayCache {
+			public int $gets = 0;
+			public function get($key): mixed {
+				$this->gets++;
+				return parent::get($key);
+			}
+		};
+		$cache->set('all_protected_folders', json_encode(['/files/A/B', '/__groupfolders/7']));
+		$factory = $this->createMock(ICacheFactory::class);
+		$factory->method('createDistributed')->willReturn($cache);
 		$db = $this->createMock(IDBConnection::class);
-		$db->method('getQueryBuilder')->willReturn($qb);
+		$db->expects($this->never())->method('getQueryBuilder');
+		$checker = new ProtectionChecker($db, $factory);
 
-		$checker = new ProtectionChecker($db, $this->cacheFactory);
-		$checker->isProtectedOrParentProtected('/a/b/c');
+		for ($i = 0; $i < 100; $i++) {
+			$checker->isProtected("/files/A/node$i");
+			$checker->hasProtectedDescendant("/files/A/node$i");
+			$checker->getProtectedAncestors("/__groupfolders/7/node$i");
+			$checker->isProtectedOrParentProtected("/files/A/B/node$i");
+		}
+		$this->assertSame(1, $cache->gets);
+	}
 
-		// /a/b/c (initial) + /a + /a/b = 3 DB calls (not 4 which would be the bug)
-		$this->assertSame(3, $callCount);
+	public function testANewProtectionIsSeenAfterClearCacheForPath(): void {
+		$checker = $this->checkerWithRows([['path' => '/files/new']]);
+		$this->cache->set('all_protected_folders', json_encode(['/files/old']));
+		$this->assertFalse($checker->isProtected('/files/new'));
+
+		$checker->clearCacheForPath('/files/new');
+		$this->assertTrue($checker->isProtected('/files/new'), 'The copy kept for the request is dropped too');
 	}
 
 	// -------------------------------------------------------------------------

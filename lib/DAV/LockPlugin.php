@@ -97,6 +97,11 @@ class LockPlugin extends ServerPlugin {
 	}
 
 	public function propFind(PropFind $propFind, \Sabre\DAV\INode $node): void {
+		// Nobody asks for these two in a normal listing (not the Files app, not the desktop
+		// client): skip the protection lookups for every node of it.
+		if (!$propFind->isAllProps() && array_intersect(['{http://nextcloud.org/ns}is-locked', '{http://nextcloud.org/ns}lock-reason'], $propFind->getRequestedProperties()) === []) {
+			return;
+		}
 		try {
 			$candidates = $this->getNodePathCandidates($node);
 			if (empty($candidates)) {

@@ -30,8 +30,14 @@ use OCP\IDBConnection;
 
 class ProtectionChecker {
 
+	/** How long a process keeps its copy of the protected list (see snapshot()). */
+	private const SNAPSHOT_SECONDS = 5;
+
 	private IDBConnection $db;
 	private ICache $cache;
+	/** @var array{exact: array<string, true>, ancestors: array<string, true>}|null */
+	private ?array $snapshot = null;
+	private int $snapshotAt = 0;
 
 	public function __construct(IDBConnection $db, ICacheFactory $cacheFactory) {
 		$this->db = $db;
@@ -44,54 +50,43 @@ class ProtectionChecker {
 	 * Verifica se um path está protegido (exact match)
 	 */
 	public function isProtected(string $path): bool {
-		$path = $this->normalizePath($path);
-		// Verifica se o path está protegido (exact match). Usa cache para acelerar.
-
-		// Check cache first
-		$cacheKey = 'protected_' . md5($path);
-		$cached = $this->cache->get($cacheKey);
-		if ($cached !== null) {
-			// Cache hit: devolve resultado imediatamente.
-			return (bool)$cached;
-		}
-
-		// Check database
-		$result = $this->checkDatabaseExact($path);
-
-		// Cache result for 5 minutes
-		$this->cache->set($cacheKey, $result ? 1 : 0, 300);
-
-		return $result;
+		return isset($this->snapshot()['exact'][$this->normalizePath($path)]);
 	}
 
 	/**
 	 * Check if a path or any of its parent paths are protected
 	 */
 	public function isProtectedOrParentProtected(string $path): bool {
-		$path = $this->normalizePath($path);
+		return $this->isProtected($path) || $this->getProtectedAncestors($path) !== [];
+	}
 
-		// Check the path itself first
-		if ($this->isProtected($path)) {
-			return true;
+	/**
+	 * The protected list, normalised, as two sets: the protected paths and every folder
+	 * above one of them. The DAV plugins ask about every node of every PROPFIND, several
+	 * times (one call per path format, two plugins), and each question used to be a cache
+	 * read: about six per listed node. Now it is one cache read per request.
+	 *
+	 * A process keeps it SNAPSHOT_SECONDS at most, so that long-running ones (cron, occ)
+	 * see protections added meanwhile; clearCacheForPath() and clearCache() drop it.
+	 *
+	 * @return array{exact: array<string, true>, ancestors: array<string, true>}
+	 */
+	private function snapshot(): array {
+		if ($this->snapshot !== null && time() - $this->snapshotAt < self::SNAPSHOT_SECONDS) {
+			return $this->snapshot;
 		}
-
-		// Check ancestor paths (e.g. /a/b/c → /a, /a/b).
-		// We stop one segment short of the full path because that was already checked above.
-		$parts = explode('/', trim($path, '/'));
-		array_pop($parts); // drop last segment to avoid re-checking $path
-		$currentPath = '';
-
-		foreach ($parts as $part) {
-			if ($part === '') {
-				continue;
-			}
-			$currentPath .= '/' . $part;
-			if ($this->isProtected($currentPath)) {
-				return true;
+		$exact = [];
+		$ancestors = [];
+		foreach ($this->getProtectedFolders() as $protectedPath) {
+			$protectedPath = $this->normalizePath((string)$protectedPath);
+			$exact[$protectedPath] = true;
+			for ($parent = $protectedPath; $parent !== '/';) {
+				$parent = dirname($parent);
+				$ancestors[$parent] = true;
 			}
 		}
-
-		return false;
+		$this->snapshotAt = time();
+		return $this->snapshot = ['exact' => $exact, 'ancestors' => $ancestors];
 	}
 
 	/**
@@ -123,29 +118,15 @@ class ProtectionChecker {
 	}
 
 	/**
-	 * Verifica se existe uma entrada EXACTA na tabela folder_protection.
-	 * Usa path_hash (MD5 do path normalizado) para o lookup — o índice único
-	 * está em path_hash, não em path, para contornar o limite de 3072 bytes
-	 * do InnoDB em MySQL/MariaDB com utf8mb4.
-	 */
-	private function checkDatabaseExact(string $path): bool {
-		$qb = $this->db->getQueryBuilder();
-		$qb->select('id')
-			->from('folder_protection')
-			->where($qb->expr()->eq('path_hash', $qb->createNamedParameter(md5($path))));
-
-		$result = $qb->executeQuery();
-		$row = $result->fetch();
-		$result->closeCursor();
-
-		return $row !== false && $row !== null;
-	}
-
-	/**
 	 * Normaliza paths usados na DB: remove slashes redundantes e garante leading slash.
 	 * Ex: "" -> "/", "foo/bar" -> "/foo/bar"
 	 */
 	public function normalizePath(string $path): string {
+		// Already normalised (what the DAV layer passes almost always): skip the regex,
+		// this runs several times per PROPFIND node.
+		if ($path !== '/' && str_starts_with($path, '/') && !str_ends_with($path, '/') && !str_contains($path, '//')) {
+			return $path;
+		}
 		// Colapsa barras duplicadas para que '/a//b' e '/a/b' produzam o mesmo
 		// path_hash. Sem isto, um path com '//' introduzido pelo admin geraria um
 		// hash que a camada DAV (que vê paths internos já limpos) nunca corresponde.
@@ -198,48 +179,26 @@ class ProtectionChecker {
 	 * Ex: se '/files/A/B/C' está protegido, hasProtectedDescendant('/files/A') → true
 	 */
 	public function hasProtectedDescendant(string $path): bool {
-		$normalizedPath = $this->normalizePath($path);
-
-		// Se o caminho for a raiz, qualquer proteção existente é uma descendente.
-		if ($normalizedPath === '/') {
-			return !empty($this->getProtectedFolders());
-		}
-
-		// Prefix-match sobre a lista já em cache em vez de um LIKE por chamada.
-		// Motivo: isto passou a correr no PROPFIND, uma vez por nó listado — uma
-		// query por ficheiro numa pasta grande era insustentável. A lista é
-		// invalidada por clearCacheForPath() em qualquer protect/unprotect, tal como
-		// isProtected(), por isso não fica mais desactualizada do que já ficava.
-		// Bónus: comparar strings em PHP dispensa o escape dos wildcards do LIKE,
-		// onde um '_' no nome da pasta dava falsos positivos.
-		$prefix = rtrim($normalizedPath, '/') . '/';
-
-		foreach ($this->getProtectedFolders() as $protectedPath) {
-			if (str_starts_with($this->normalizePath($protectedPath), $prefix)) {
-				return true;
-			}
-		}
-
-		return false;
+		// Respeita segmentos ('/files/A' não é ascendente de '/files/AB/C') e não tem os
+		// wildcards de um LIKE, onde um '_' no nome dava falsos positivos.
+		return isset($this->snapshot()['ancestors'][$this->normalizePath($path)]);
 	}
 
 	/**
 	 * Protected folders that strictly contain $path (the path itself excluded), nearest
-	 * first. Used by the mass deletion guard, which counts deletions per protected
-	 * folder. Prefix match over the cached list, like hasProtectedDescendant().
+	 * first. Used by the mass deletion guard, which counts deletions per protected folder.
 	 *
 	 * @return list<string> normalised paths
 	 */
 	public function getProtectedAncestors(string $path): array {
-		$path = $this->normalizePath($path);
+		$exact = $this->snapshot()['exact'];
 		$ancestors = [];
-		foreach ($this->getProtectedFolders() as $protectedPath) {
-			$protectedPath = $this->normalizePath($protectedPath);
-			if ($protectedPath !== '/' && str_starts_with($path, $protectedPath . '/')) {
-				$ancestors[] = $protectedPath;
+		for ($current = $this->normalizePath($path); $current !== '/';) {
+			$current = dirname($current);
+			if ($current !== '/' && isset($exact[$current])) {
+				$ancestors[] = $current;
 			}
 		}
-		usort($ancestors, static fn (string $a, string $b): int => strlen($b) <=> strlen($a));
 		return $ancestors;
 	}
 
@@ -290,6 +249,7 @@ class ProtectionChecker {
 		$this->cache->remove('folder_protection_info_' . md5($path));
 		$this->cache->remove('all_protected_folders');
 		$this->cache->remove('api_status_response');
+		$this->snapshot = null;
 	}
 
 	/**
@@ -298,5 +258,6 @@ class ProtectionChecker {
 	 */
 	public function clearCache(): void {
 		$this->cache->clear();
+		$this->snapshot = null;
 	}
 }

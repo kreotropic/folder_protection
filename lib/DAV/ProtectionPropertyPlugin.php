@@ -34,6 +34,16 @@ class ProtectionPropertyPlugin extends ServerPlugin {
 	public const PROP_OC_PERMISSIONS = '{http://owncloud.org/ns}permissions';
 	public const PROP_GETETAG = '{DAV:}getetag';
 
+	/** What the checks below answer; without any of them they are skipped. */
+	private const ANSWERED = [
+		self::PROP_IS_PROTECTED,
+		self::PROP_PROTECTION_REASON,
+		self::PROP_IS_DELETABLE,
+		self::PROP_IS_RENAMEABLE,
+		self::PROP_IS_MOVEABLE,
+		self::PROP_OC_PERMISSIONS,
+	];
+
 	private DeleteGuardService $deleteGuard;
 
 	/** @var array<int, true> guard trips that took the delete permission away in this response */
@@ -82,6 +92,11 @@ class ProtectionPropertyPlugin extends ServerPlugin {
 		$userId = $this->deleteGuard->getCurrentUserId();
 		if ($userId !== null && $node instanceof Directory) {
 			$this->applyGuardEtag($propFind, $node, $userId, $candidates);
+		}
+
+		// The desktop client's etag poll asks for getetag only: nothing to check.
+		if (!$propFind->isAllProps() && array_intersect(self::ANSWERED, $propFind->getRequestedProperties()) === []) {
+			return;
 		}
 
 		// Check protection against all path format candidates

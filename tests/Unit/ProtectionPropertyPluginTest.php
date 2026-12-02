@@ -114,6 +114,20 @@ class ProtectionPropertyPluginTest extends TestCase {
 		$this->assertSame(self::ETAG, $propFind->get('{DAV:}getetag'));
 	}
 
+	public function testEtagPollSkipsTheProtectionChecks(): void {
+		// The desktop client polls the root's etag every 30 s: getetag only.
+		$this->guard->method('hasEtagSalts')->willReturn(false);
+		$this->checker->expects($this->never())->method('isProtected');
+		$this->checker->expects($this->never())->method('hasProtectedDescendant');
+		$this->guard->expects($this->never())->method('hasActiveTrips');
+
+		$propFind = new PropFind('files/alice', ['{DAV:}getetag']);
+		$propFind->handle('{DAV:}getetag', self::ETAG);
+		$this->plugin()->propFind($propFind, $this->node(Directory::class, 10, 'files'));
+
+		$this->assertSame(self::ETAG, $propFind->get('{DAV:}getetag'));
+	}
+
 	public function testListingWithoutDeleteBecauseOfATripIsRecordedAfterTheResponse(): void {
 		$this->guard->method('hasEtagSalts')->willReturn(false);
 		$this->guard->method('hasActiveTrips')->willReturn(true);
