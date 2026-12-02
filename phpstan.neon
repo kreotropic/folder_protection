@@ -1,0 +1,22 @@
+# SPDX-FileCopyrightText: 2026 Ricardo Ferreira <rsfneg@gmail.com>
+# SPDX-License-Identifier: AGPL-3.0-or-later
+
+parameters:
+    paths:
+        - lib
+    level: 5
+    # nextcloud/ocp ships only OCP\ (dev-only stubs, not a runtime dependency).
+    # Sabre comes from vendor-bin/phpstan, not vendor/: tests/bootstrap.php loads
+    # vendor/autoload.php before the server's autoloader, and a second copy of Sabre
+    # in vendor/ would shadow the server's one in the tests.
+    scanDirectories:
+        - vendor/nextcloud/ocp
+        - vendor-bin/phpstan/vendor/sabre
+        - vendor-bin/phpstan/vendor/symfony/console
+    # Server-private classes the app uses (OC\…, OCA\DAV\…, OCA\Files_Trashbin\…).
+    scanFiles:
+        - stubs/server.stub
+
+includes:
+    # Warnings in code older than this config, kept only for files 2.6.1 does not touch.
+    - phpstan-baseline.neon

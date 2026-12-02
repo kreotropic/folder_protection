@@ -1,4 +1,5 @@
 <?php
+
 declare(strict_types=1);
 
 namespace OCA\FolderProtection\BackgroundJob;
@@ -14,16 +15,16 @@ use OCP\BackgroundJob\TimedJob;
  */
 class EndExpiredGuardTrips extends TimedJob {
 
-    public function __construct(
-        ITimeFactory $time,
-        private DeleteGuardService $deleteGuard,
-    ) {
-        parent::__construct($time);
-        $this->setInterval(5 * 60);
-        $this->setTimeSensitivity(self::TIME_SENSITIVE);
-    }
+	public function __construct(
+		ITimeFactory $time,
+		private DeleteGuardService $deleteGuard,
+	) {
+		parent::__construct($time);
+		$this->setInterval(5 * 60);
+		$this->setTimeSensitivity(self::TIME_SENSITIVE);
+	}
 
-    protected function run($argument): void {
-        $this->deleteGuard->endExpiredTrips();
-    }
+	protected function run($argument): void {
+		$this->deleteGuard->endExpiredTrips();
+	}
 }

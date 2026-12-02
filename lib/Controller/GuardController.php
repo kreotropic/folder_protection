@@ -1,4 +1,5 @@
 <?php
+
 declare(strict_types=1);
 
 namespace OCA\FolderProtection\Controller;
@@ -18,28 +19,28 @@ use OCP\IRequest;
  */
 class GuardController extends Controller {
 
-    public function __construct(
-        string $appName,
-        IRequest $request,
-        private DeleteGuardService $deleteGuard,
-    ) {
-        parent::__construct($appName, $request);
-    }
+	public function __construct(
+		string $appName,
+		IRequest $request,
+		private DeleteGuardService $deleteGuard,
+	) {
+		parent::__construct($appName, $request);
+	}
 
-    #[NoCSRFRequired]
-    public function index(): JSONResponse {
-        return new JSONResponse([
-            'settings' => $this->deleteGuard->getSettings(),
-            'trips'    => $this->deleteGuard->listActiveTrips(),
-        ]);
-    }
+	#[NoCSRFRequired]
+	public function index(): JSONResponse {
+		return new JSONResponse([
+			'settings' => $this->deleteGuard->getSettings(),
+			'trips' => $this->deleteGuard->listActiveTrips(),
+		]);
+	}
 
-    public function saveSettings(bool $enabled, int $maxItems, int $maxMb, int $windowMinutes, int $blockHours): JSONResponse {
-        try {
-            $this->deleteGuard->saveSettings($enabled, $maxItems, $maxMb, $windowMinutes, $blockHours);
-        } catch (\InvalidArgumentException $e) {
-            return new JSONResponse(['message' => $e->getMessage()], Http::STATUS_BAD_REQUEST);
-        }
-        return new JSONResponse(['settings' => $this->deleteGuard->getSettings()]);
-    }
+	public function saveSettings(bool $enabled, int $maxItems, int $maxMb, int $windowMinutes, int $blockHours): JSONResponse {
+		try {
+			$this->deleteGuard->saveSettings($enabled, $maxItems, $maxMb, $windowMinutes, $blockHours);
+		} catch (\InvalidArgumentException $e) {
+			return new JSONResponse(['message' => $e->getMessage()], Http::STATUS_BAD_REQUEST);
+		}
+		return new JSONResponse(['settings' => $this->deleteGuard->getSettings()]);
+	}
 }

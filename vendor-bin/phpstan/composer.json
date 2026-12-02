@@ -1,0 +1,12 @@
+{
+    "config": {
+        "platform": {
+            "ext-curl": "8.3"
+        }
+    },
+    "require-dev": {
+        "phpstan/phpstan": "^2.1",
+        "sabre/dav": "~4.7.0",
+        "symfony/console": "^7.4"
+    }
+}

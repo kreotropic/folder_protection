@@ -50,3 +50,7 @@ appinfo/signature.json
 
 # Per-version info.xml copies written by build/nc-instance.sh
 /build/.generated/
+
+# Dev tools installed by composer-bin-plugin (their composer.json/lock are committed)
+/vendor-bin/*/vendor/
+.php-cs-fixer.cache

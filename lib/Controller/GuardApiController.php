@@ -1,4 +1,5 @@
 <?php
+
 declare(strict_types=1);
 
 namespace OCA\FolderProtection\Controller;
@@ -28,50 +29,50 @@ use Psr\Log\LoggerInterface;
  */
 class GuardApiController extends OCSController {
 
-    public function __construct(
-        string $appName,
-        IRequest $request,
-        private DeleteGuardService $deleteGuard,
-        private IUserSession $userSession,
-        private LoggerInterface $logger,
-    ) {
-        parent::__construct($appName, $request);
-    }
+	public function __construct(
+		string $appName,
+		IRequest $request,
+		private DeleteGuardService $deleteGuard,
+		private IUserSession $userSession,
+		private LoggerInterface $logger,
+	) {
+		parent::__construct($appName, $request);
+	}
 
-    /**
-     * Admin only (the default, see AdminController).
-     */
-    public function release(int $id): DataResponse {
-        $trip = $this->deleteGuard->getTrip($id);
-        if ($trip === null) {
-            return new DataResponse(['message' => 'Not found'], Http::STATUS_NOT_FOUND);
-        }
-        if ($trip['endedAt'] !== null) {
-            return new DataResponse(['released' => false, 'alreadyEnded' => true]);
-        }
-        $this->deleteGuard->release($id, $this->userSession->getUser()?->getUID() ?? '');
-        return new DataResponse(['released' => true]);
-    }
+	/**
+	 * Admin only (the default, see AdminController).
+	 */
+	public function release(int $id): DataResponse {
+		$trip = $this->deleteGuard->getTrip($id);
+		if ($trip === null) {
+			return new DataResponse(['message' => 'Not found'], Http::STATUS_NOT_FOUND);
+		}
+		if ($trip['endedAt'] !== null) {
+			return new DataResponse(['released' => false, 'alreadyEnded' => true]);
+		}
+		$this->deleteGuard->release($id, $this->userSession->getUser()?->getUID() ?? '');
+		return new DataResponse(['released' => true]);
+	}
 
-    /**
-     * Only the user who was stopped may restore: the trash bin restores as the
-     * logged-in user, into their own files.
-     */
-    #[NoAdminRequired]
-    public function restore(int $id): DataResponse {
-        $userId = $this->userSession->getUser()?->getUID();
-        $trip   = $this->deleteGuard->getTrip($id);
-        if ($trip === null || $userId === null || $trip['userId'] !== $userId) {
-            return new DataResponse(['message' => 'Not found'], Http::STATUS_NOT_FOUND);
-        }
-        if ($trip['restoredAt'] !== null) {
-            return new DataResponse(['restored' => 0, 'failed' => 0, 'alreadyRestored' => true]);
-        }
-        try {
-            return new DataResponse($this->deleteGuard->restore($trip));
-        } catch (\RuntimeException $e) {
-            $this->logger->warning('FolderProtection: guard restore failed: ' . $e->getMessage(), ['app' => 'folder_protection']);
-            return new DataResponse(['message' => $e->getMessage()], Http::STATUS_CONFLICT);
-        }
-    }
+	/**
+	 * Only the user who was stopped may restore: the trash bin restores as the
+	 * logged-in user, into their own files.
+	 */
+	#[NoAdminRequired]
+	public function restore(int $id): DataResponse {
+		$userId = $this->userSession->getUser()?->getUID();
+		$trip = $this->deleteGuard->getTrip($id);
+		if ($trip === null || $userId === null || $trip['userId'] !== $userId) {
+			return new DataResponse(['message' => 'Not found'], Http::STATUS_NOT_FOUND);
+		}
+		if ($trip['restoredAt'] !== null) {
+			return new DataResponse(['restored' => 0, 'failed' => 0, 'alreadyRestored' => true]);
+		}
+		try {
+			return new DataResponse($this->deleteGuard->restore($trip));
+		} catch (\RuntimeException $e) {
+			$this->logger->warning('FolderProtection: guard restore failed: ' . $e->getMessage(), ['app' => 'folder_protection']);
+			return new DataResponse(['message' => $e->getMessage()], Http::STATUS_CONFLICT);
+		}
+	}
 }

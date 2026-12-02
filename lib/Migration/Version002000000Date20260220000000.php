@@ -21,67 +21,67 @@ use OCP\Migration\SimpleMigrationStep;
  */
 class Version002000000Date20260220000000 extends SimpleMigrationStep {
 
-    public function changeSchema(IOutput $output, Closure $schemaClosure, array $options): ?ISchemaWrapper {
-        /** @var ISchemaWrapper $schema */
-        $schema = $schemaClosure();
+	public function changeSchema(IOutput $output, Closure $schemaClosure, array $options): ?ISchemaWrapper {
+		/** @var ISchemaWrapper $schema */
+		$schema = $schemaClosure();
 
-        if (!$schema->hasTable('folder_protection')) {
-            $table = $schema->createTable('folder_protection');
+		if (!$schema->hasTable('folder_protection')) {
+			$table = $schema->createTable('folder_protection');
 
-            $table->addColumn('id', Types::BIGINT, [
-                'autoincrement' => true,
-                'notnull' => true,
-                'length' => 20,
-            ]);
+			$table->addColumn('id', Types::BIGINT, [
+				'autoincrement' => true,
+				'notnull' => true,
+				'length' => 20,
+			]);
 
-            $table->addColumn('path', Types::STRING, [
-                'notnull' => true,
-                'length' => 4000,
-            ]);
+			$table->addColumn('path', Types::STRING, [
+				'notnull' => true,
+				'length' => 4000,
+			]);
 
-            // MD5 of the normalised path — used as the unique index key.
-            // VARCHAR(4000) cannot be indexed on MySQL/MariaDB (InnoDB limit is
-            // 3072 bytes with utf8mb4); path_hash sidesteps that constraint.
-            $table->addColumn('path_hash', Types::STRING, [
-                'notnull' => true,
-                'length' => 32,
-                'default' => '',
-            ]);
+			// MD5 of the normalised path — used as the unique index key.
+			// VARCHAR(4000) cannot be indexed on MySQL/MariaDB (InnoDB limit is
+			// 3072 bytes with utf8mb4); path_hash sidesteps that constraint.
+			$table->addColumn('path_hash', Types::STRING, [
+				'notnull' => true,
+				'length' => 32,
+				'default' => '',
+			]);
 
-            $table->addColumn('file_id', Types::BIGINT, [
-                'notnull' => false,
-            ]);
+			$table->addColumn('file_id', Types::BIGINT, [
+				'notnull' => false,
+			]);
 
-            $table->addColumn('user_id', Types::STRING, [
-                'notnull' => false,
-                'length' => 64,
-                'default' => null,
-            ]);
+			$table->addColumn('user_id', Types::STRING, [
+				'notnull' => false,
+				'length' => 64,
+				'default' => null,
+			]);
 
-            $table->addColumn('created_at', Types::BIGINT, [
-                'notnull' => true,
-                'default' => 0,
-            ]);
+			$table->addColumn('created_at', Types::BIGINT, [
+				'notnull' => true,
+				'default' => 0,
+			]);
 
-            $table->addColumn('created_by', Types::STRING, [
-                'notnull' => false,
-                'length' => 64,
-                'default' => null,
-            ]);
+			$table->addColumn('created_by', Types::STRING, [
+				'notnull' => false,
+				'length' => 64,
+				'default' => null,
+			]);
 
-            $table->addColumn('reason', Types::TEXT, [
-                'notnull' => false,
-                'default' => null,
-            ]);
+			$table->addColumn('reason', Types::TEXT, [
+				'notnull' => false,
+				'default' => null,
+			]);
 
-            $table->setPrimaryKey(['id']);
-            $table->addUniqueIndex(['path_hash'], 'fp_path_hash_idx');
-            $table->addIndex(['file_id'], 'fp_file_id_idx');
-            $table->addIndex(['created_at'], 'fp_created_idx');
+			$table->setPrimaryKey(['id']);
+			$table->addUniqueIndex(['path_hash'], 'fp_path_hash_idx');
+			$table->addIndex(['file_id'], 'fp_file_id_idx');
+			$table->addIndex(['created_at'], 'fp_created_idx');
 
-            $output->info('Created folder_protection table (version 2 schema)');
-        }
+			$output->info('Created folder_protection table (version 2 schema)');
+		}
 
-        return $schema;
-    }
+		return $schema;
+	}
 }

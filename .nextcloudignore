@@ -17,7 +17,15 @@ package.json
 package-lock.json
 composer.json
 composer.lock
+# Ferramentas de desenvolvimento (composer-bin-plugin), PHPStan e PHP CS Fixer
+vendor-bin/
+stubs/
+phpstan.neon
+phpstan-baseline.neon
+.php-cs-fixer.dist.php
+.php-cs-fixer.cache
 js/*.map
+eslint.config.mjs
 
 # --- Testes ------------------------------------------------------------------
 tests/
