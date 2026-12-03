@@ -1,5 +1,29 @@
 # Changelog
 
+## [2.6.2] - Unreleased
+
+### Changed
+- **Files and plain folders can be copied and moved out of a protected folder.** Until
+  now any copy or move whose source was inside a protected folder was refused, unless
+  the destination was protected too. Now the content of a protected folder (files, and
+  folders with no protected folder inside) can be copied or moved anywhere. Still
+  refused: copying or moving a protected folder itself, and a folder that contains a
+  protected folder, except between protected folders.
+- Moving out of a protected folder takes items away from it like deleting them, so the
+  mass deletion guard counts it the same way, as it already counted moves and renames
+  inside protected folders. A user who moves many items out in a short time is stopped
+  like one who deletes them. With the guard off, moves out are not limited, just like
+  deletions. "Restore deleted items" only brings back what went to the trash bin; moved
+  items stay where they were moved to.
+
+### Fixed
+- **Copying or moving from a protected folder into a protected Team folder was
+  refused** ("The files are locked"), although the same copy between two protected
+  folders of the same storage was allowed. Between the user's own files and a Team
+  folder the check ignored that the destination was protected.
+- Refusing to copy a folder that contains a protected folder said that the folder itself
+  was protected. The message now says that it contains protected folders.
+
 ## [2.6.1] - 2026-12-02
 
 Recommended for every 2.6.0 installation, urgently where the mass deletion guard is

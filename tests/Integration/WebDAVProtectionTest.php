@@ -259,6 +259,60 @@ class WebDAVProtectionTest extends TestCase {
 	// Tests — COPY
 	// -------------------------------------------------------------------------
 
+	public function testContentOfAProtectedFolderCanBeCopiedOut(): void {
+		// A copy takes nothing away from the protected folder.
+		$folder = "/TestProt_CopyOut_{$this->runId}";
+		$this->setupProtectedFolder($folder);
+		$this->createFile("$folder/a.txt", 'content');
+		$this->createFolder("$folder/Sub");
+		$this->createFile("$folder/Sub/b.txt", 'content');
+
+		$file = $this->dav('COPY', "$folder/a.txt", ['Destination' => $this->davBase . "/TestFree_CopyOut_{$this->runId}.txt"]);
+		$this->createdDavPaths[] = "/TestFree_CopyOut_{$this->runId}.txt";
+		$sub = $this->dav('COPY', "$folder/Sub", ['Destination' => $this->davBase . "/TestFree_CopyOutSub_{$this->runId}"]);
+		$this->createdDavPaths[] = "/TestFree_CopyOutSub_{$this->runId}";
+
+		$this->assertSame(201, $file['http_code'], 'A file can be copied out of a protected folder');
+		$this->assertSame(201, $sub['http_code'], 'So can a folder with no protected folder inside');
+		$this->assertFolderExists("/TestFree_CopyOutSub_{$this->runId}/b.txt");
+		$this->assertFolderExists("$folder/Sub/b.txt", 'The source stays where it was');
+	}
+
+	public function testFolderContainingAProtectedOneCannotBeCopied(): void {
+		$parent = "/TestProt_CopyParent_{$this->runId}";
+		$this->createFolder($parent);
+		$this->setupProtectedFolder("$parent/Prot");
+
+		$response = $this->dav('COPY', $parent, ['Destination' => $this->davBase . "/TestProt_CopyParent_{$this->runId}_Dest"]);
+		$this->createdDavPaths[] = "/TestProt_CopyParent_{$this->runId}_Dest";
+
+		$this->assertSame(423, $response['http_code']);
+		$this->assertStringContainsString('contains protected folders and cannot be copied', $response['body']);
+		$this->assertFolderNotExists("/TestProt_CopyParent_{$this->runId}_Dest");
+	}
+
+	public function testCopyAndMoveFromAProtectedFolderIntoAProtectedTeamFolder(): void {
+		// Home storage → Team folder storage: the storage layer used to look at the
+		// source only, and refused what the DAV layer had allowed.
+		$folder = "/TestProt_CopyToTeam_{$this->runId}";
+		$this->setupProtectedFolder($folder);
+		$this->createFile("$folder/a.txt", 'content');
+		$this->createFile("$folder/b.txt", 'content');
+		$name = "TestProt_CopyTeamDst_{$this->runId}";
+		$this->createFolder("/team/$name");
+		$this->protectPath($this->resolveGroupFolderPath('team') . "/$name");
+
+		$copy = $this->dav('COPY', "$folder/a.txt", ['Destination' => $this->davBase . "/team/$name/a.txt"]);
+		$move = $this->dav('MOVE', "$folder/b.txt", ['Destination' => $this->davBase . "/team/$name/b.txt"]);
+		$this->createdDavPaths[] = "/team/$name/a.txt";
+		$this->createdDavPaths[] = "/team/$name/b.txt";
+
+		$this->assertSame(201, $copy['http_code'], 'COPY between protected folders across storages: ' . $copy['body']);
+		$this->assertSame(201, $move['http_code'], 'MOVE between protected folders across storages: ' . $move['body']);
+		$this->assertFolderExists("/team/$name/a.txt");
+		$this->assertFolderExists("/team/$name/b.txt");
+	}
+
 	// -------------------------------------------------------------------------
 	// Tests — content of a protected folder (upload / delete into the trash bin)
 	// -------------------------------------------------------------------------
@@ -343,6 +397,70 @@ class WebDAVProtectionTest extends TestCase {
 			$this->assertSame(200, $this->ocs('POST', "/api/v1/guard/{$trip['id']}/release")['http_code']);
 			$this->assertStringContainsString('D', $this->permissionsOf("$folder/f5.txt"), 'Delete permission must be back after release');
 			$this->assertSame(204, $this->dav('DELETE', "$folder/f5.txt")['http_code'], 'Deleting must work again after release');
+		});
+	}
+
+	public function testContentOfAProtectedFolderCanBeMovedOut(): void {
+		$folder = "/TestProt_MoveOut_{$this->runId}";
+		$this->setupProtectedFolder($folder);
+		$this->createFile("$folder/a.txt", 'content');
+		$this->createFolder("$folder/Sub");
+		$this->createFile("$folder/Sub/b.txt", 'content');
+
+		$file = $this->dav('MOVE', "$folder/a.txt", ['Destination' => $this->davBase . "/TestFree_MoveOut_{$this->runId}.txt"]);
+		$this->createdDavPaths[] = "/TestFree_MoveOut_{$this->runId}.txt";
+		$sub = $this->dav('MOVE', "$folder/Sub", ['Destination' => $this->davBase . "/TestFree_MoveOutSub_{$this->runId}"]);
+		$this->createdDavPaths[] = "/TestFree_MoveOutSub_{$this->runId}";
+
+		$this->assertSame(201, $file['http_code'], 'A file can be moved out of a protected folder: ' . $file['body']);
+		$this->assertSame(201, $sub['http_code'], 'So can a folder with no protected folder inside: ' . $sub['body']);
+		$this->assertFolderExists("/TestFree_MoveOutSub_{$this->runId}/b.txt");
+		$this->assertFolderNotExists("$folder/a.txt");
+	}
+
+	public function testGuardCountsMovesOutOfAProtectedFolder(): void {
+		// Moving out takes items away from the protected folder like deleting them.
+		$folder = "/TestProt_GuardMove_{$this->runId}";
+		$this->createFolder($folder);
+		for ($i = 1; $i <= 5; $i++) {
+			$this->createFile("$folder/f$i.txt", "content $i");
+		}
+		$this->protectPath('/files' . $folder);
+
+		$this->withGuard(3, 0, function () use ($folder): void {
+			for ($i = 1; $i <= 3; $i++) {
+				$response = $this->dav('MOVE', "$folder/f$i.txt", ['Destination' => $this->davBase . "/TestFree_GuardMove_{$this->runId}_f$i.txt"]);
+				$this->createdDavPaths[] = "/TestFree_GuardMove_{$this->runId}_f$i.txt";
+				$this->assertSame(201, $response['http_code'], "Move $i is under the limit");
+			}
+			$refused = $this->dav('MOVE', "$folder/f4.txt", ['Destination' => $this->davBase . "/TestFree_GuardMove_{$this->runId}_f4.txt"]);
+			$this->createdDavPaths[] = "/TestFree_GuardMove_{$this->runId}_f4.txt";
+			$this->assertSame(403, $refused['http_code'], 'A move past the limit must be refused');
+			$this->assertStringContainsString('Too many deletions', $refused['body']);
+			$this->assertFolderExists("$folder/f4.txt", 'The refused file stays in place');
+			$this->assertFolderNotExists("/TestFree_GuardMove_{$this->runId}_f4.txt");
+
+			$trip = $this->findTrip('/files' . $folder);
+			$this->assertNotNull($trip);
+			$this->assertSame(3, $trip['deletedCount']);
+		});
+	}
+
+	public function testGuardCountsRenamesInsideAProtectedFolder(): void {
+		// By design: a mass rename (ransomware through a sync client) is stopped too.
+		$folder = "/TestProt_GuardRename_{$this->runId}";
+		$this->createFolder($folder);
+		for ($i = 1; $i <= 4; $i++) {
+			$this->createFile("$folder/f$i.txt", "content $i");
+		}
+		$this->protectPath('/files' . $folder);
+
+		$this->withGuard(3, 0, function () use ($folder): void {
+			for ($i = 1; $i <= 3; $i++) {
+				$this->assertSame(201, $this->dav('MOVE', "$folder/f$i.txt", ['Destination' => $this->davBase . "$folder/r$i.txt"])['http_code'], "Rename $i is under the limit");
+			}
+			$this->assertSame(403, $this->dav('MOVE', "$folder/f4.txt", ['Destination' => $this->davBase . "$folder/r4.txt"])['http_code'], 'A rename past the limit must be refused');
+			$this->assertFolderExists("$folder/f4.txt");
 		});
 	}
 

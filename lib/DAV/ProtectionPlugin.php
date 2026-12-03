@@ -378,14 +378,18 @@ class ProtectionPlugin extends ServerPlugin {
 			foreach ($srcCandidates as $candidate) {
 				$directlyProtected = $this->protectionChecker->isProtected($candidate);
 				$insideProtected = !$directlyProtected && $this->protectionChecker->isProtectedOrParentProtected($candidate);
-				$hasProtectedChild = !$directlyProtected && !$insideProtected && $this->protectionChecker->hasProtectedDescendant($candidate);
+				$hasProtectedChild = !$directlyProtected && $this->protectionChecker->hasProtectedDescendant($candidate);
 
-				if (!$directlyProtected && !$insideProtected && !$hasProtectedChild) {
+				// The content of a protected folder (files, and folders with no protected
+				// folder inside) may be moved anywhere: like a deletion, it is limited by
+				// the mass deletion guard, which beforeUnbind() has already applied to
+				// this MOVE's source. StorageWrapper::assertMoveAllowed() agrees.
+				if (!$directlyProtected && !$hasProtectedChild) {
 					continue;
 				}
 
-				// Allow moves where both source and destination are within the same
-				// protected scope (e.g. renaming a file inside a protected folder).
+				// A folder that contains a protected one may still move within protected
+				// folders (from one protected folder into another).
 				if ($insideProtected) {
 					$dstProtected = false;
 					foreach ($destCandidates as $dst) {
@@ -486,50 +490,59 @@ class ProtectionPlugin extends ServerPlugin {
 		}
 	}
 
+	/**
+	 * A copy takes nothing away from a protected folder, so its content (files, and
+	 * folders with no protected folder inside) may be copied anywhere. Refused: copying a
+	 * protected folder itself, or a folder that contains one, unless both source and
+	 * destination are inside protected folders. StorageWrapper::assertCopyAllowed() applies
+	 * the same rule below DAV.
+	 */
 	public function beforeCopy($sourcePath, $destinationPath) {
 		try {
 			$srcCandidates = $this->getInternalPathCandidates($sourcePath);
-			$destCandidates = $this->getInternalPathCandidates($destinationPath);
 
 			$this->logger->debug('FolderProtection DAV: beforeCopy checking src=' . implode('|', $srcCandidates));
 
-			foreach ($srcCandidates as $checkSrc) {
-				$directlyProtected = $this->protectionChecker->isProtected($checkSrc);
-				$insideProtected = !$directlyProtected && $this->protectionChecker->isProtectedOrParentProtected($checkSrc);
-				$hasProtectedChild = !$directlyProtected && !$insideProtected && $this->protectionChecker->hasProtectedDescendant($checkSrc);
-
-				if (!$directlyProtected && !$insideProtected && !$hasProtectedChild) {
-					continue;
+			$direct = null;
+			$withChild = null;
+			$inside = false;
+			foreach ($srcCandidates as $candidate) {
+				$isProtected = $this->protectionChecker->isProtected($candidate);
+				if ($isProtected) {
+					$direct ??= $candidate;
+				} elseif ($this->protectionChecker->hasProtectedDescendant($candidate)) {
+					$withChild ??= $candidate;
 				}
-
-				// Allow copies where both source and destination are within the same
-				// protected scope (e.g. copy within a protected folder).
-				if ($insideProtected) {
-					$dstProtected = false;
-					foreach ($destCandidates as $dst) {
-						if ($this->protectionChecker->isProtectedOrParentProtected($dst)) {
-							$dstProtected = true;
-							break;
-						}
-					}
-					if ($dstProtected) {
-						continue;
-					}
+				if (!$isProtected && $this->protectionChecker->isProtectedOrParentProtected($candidate)) {
+					$inside = true;
 				}
-
-				if ($directlyProtected) {
-					$info = $this->protectionChecker->getProtectionInfo($checkSrc);
-					$reason = (is_array($info) && !empty($info['reason'])) ? (string)$info['reason'] : $this->l10n->t('Protected by server policy');
-				} elseif ($hasProtectedChild) {
-					$reason = $this->l10n->t('Contains protected subfolders');
-				} else {
-					$reason = $this->l10n->t('Protected by server policy');
-				}
-				$this->logger->warning("FolderProtection DAV: Blocking copy - source protected or inside/has protected folder: $checkSrc");
-				$this->setHeaders('copy', $reason);
-				$this->sendProtectionNotification($checkSrc, 'copy');
-				throw new FolderLocked($this->l10n->t('The folder "%s" is protected and cannot be copied.', [basename($sourcePath)]));
 			}
+			if ($direct === null && $withChild === null) {
+				return;
+			}
+
+			if ($direct === null && $inside) {
+				foreach ($this->getInternalPathCandidates($destinationPath) as $dst) {
+					if ($this->protectionChecker->isProtectedOrParentProtected($dst)) {
+						return;
+					}
+				}
+			}
+
+			$name = basename($sourcePath);
+			if ($direct !== null) {
+				$info = $this->protectionChecker->getProtectionInfo($direct);
+				$reason = (is_array($info) && !empty($info['reason'])) ? (string)$info['reason'] : $this->l10n->t('Protected by server policy');
+				$msg = $this->l10n->t('The folder "%s" is protected and cannot be copied.', [$name]);
+			} else {
+				$reason = $this->l10n->t('Contains protected subfolders');
+				$msg = $this->l10n->t('The folder "%s" contains protected folders and cannot be copied.', [$name]);
+			}
+			$checkSrc = $direct ?? $withChild;
+			$this->logger->warning("FolderProtection DAV: Blocking copy - source protected or has protected folder: $checkSrc");
+			$this->setHeaders('copy', $reason);
+			$this->sendProtectionNotification($checkSrc, 'copy');
+			throw new FolderLocked($msg);
 		} catch (\Throwable $e) {
 			if ($e instanceof FolderLocked) {
 				throw $e;

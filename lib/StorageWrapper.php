@@ -16,6 +16,9 @@ class StorageWrapper extends Wrapper {
 	/** @var string|null Mount point do storage (ex: '/ncadmin/') — usado para reconstruir o path DAV */
 	private ?string $mountPoint;
 	private ?IL10N $l10n = null;
+	private ?LoggerInterface $logger = null;
+	/** @var int|false|null Team folder id, false until resolved (see groupFolderId()) */
+	private int|false|null $groupFolderId = false;
 
 	public function __construct($parameters) {
 		parent::__construct($parameters);
@@ -31,6 +34,11 @@ class StorageWrapper extends Wrapper {
 	private function t(string $text): string {
 		$this->l10n ??= \OCP\Server::get(IFactory::class)->get('folder_protection');
 		return $this->l10n->t($text);
+	}
+
+	/** Resolved lazily, like the translations. */
+	private function logger(): LoggerInterface {
+		return $this->logger ??= \OCP\Server::get(LoggerInterface::class);
 	}
 
 	/**
@@ -69,22 +77,6 @@ class StorageWrapper extends Wrapper {
 		}
 
 		return $suffix . '/' . $inner;
-	}
-
-	/**
-	 * Checks both the canonical path and the bare variant (without 'files/' prefix)
-	 * to support DB entries stored in either format.
-	 */
-	private function isProtectedAny(string $path): bool {
-		if ($this->protectionChecker->isProtectedOrParentProtected($path)) {
-			return true;
-		}
-		// Also check without leading 'files/' for entries stored without that prefix
-		if (strpos(ltrim($path, '/'), 'files/') === 0) {
-			$bare = substr(ltrim($path, '/'), strlen('files/'));
-			return $this->protectionChecker->isProtectedOrParentProtected($bare);
-		}
-		return false;
 	}
 
 	/**
@@ -151,15 +143,161 @@ class StorageWrapper extends Wrapper {
 	}
 
 	public function copy($source, $target): bool {
-		$srcPath = $this->buildCheckPath($source);
-		$tgtPath = $this->buildCheckPath($target);
-		// Block only when copying OUT of a protected scope; copying within the same
-		// protected folder (e.g. sync temp-file pattern) must remain allowed.
-		if ($this->isProtectedAny($srcPath) && !$this->isProtectedAny($tgtPath)) {
-			$this->sendProtectionNotification($srcPath, 'copy');
-			throw new FolderLocked($this->t('This folder is protected and cannot be copied.'));
-		}
+		$this->assertCopyAllowed($this->protectionPaths($source), $this->protectionPaths($target));
 		return $this->storage->copy($source, $target);
+	}
+
+	/**
+	 * The paths a protection of $internalPath on this storage may be stored under: the
+	 * mount-point form ('files/team/sub') with its bare variant ('team/sub'), and for a
+	 * Team folder the id form ('__groupfolders/2/sub') the admin page stores. Mirrors
+	 * GroupFolderStorageTrait::getNodePathCandidates() for the DAV plugins.
+	 *
+	 * @return list<string>
+	 */
+	public function protectionPaths(string $internalPath): array {
+		$paths = [];
+		$checkPath = ltrim($this->buildCheckPath($internalPath), '/');
+		if ($checkPath !== '' && $checkPath !== '.') {
+			$paths[] = $checkPath;
+			if (str_starts_with($checkPath, 'files/')) {
+				$paths[] = substr($checkPath, strlen('files/'));
+			}
+		}
+		$folderId = $this->groupFolderId();
+		if ($folderId !== null) {
+			$inner = trim($internalPath, '/');
+			$paths[] = '__groupfolders/' . $folderId . (($inner === '' || $inner === '.') ? '' : '/' . $inner);
+		}
+		return $paths;
+	}
+
+	/** Team folder id of this storage, or null when it is not a Team folder. */
+	private function groupFolderId(): ?int {
+		if ($this->groupFolderId === false) {
+			$this->groupFolderId = null;
+			$curr = $this->storage;
+			for ($depth = 0; $curr !== null && $depth < 20; $depth++) {
+				if (method_exists($curr, 'getFolderId')) {
+					$this->groupFolderId = (int)$curr->getFolderId();
+					break;
+				}
+				$curr = $curr instanceof Wrapper ? $curr->getWrapperStorage() : null;
+			}
+		}
+		return $this->groupFolderId;
+	}
+
+	/**
+	 * Protection paths of an item on another storage. A cross-storage copy or move only
+	 * reaches the target's wrapper, so the source paths come from the source storage's own
+	 * wrapper when it has one; otherwise the internal path is checked as it is.
+	 *
+	 * @return list<string>
+	 */
+	private function sourceProtectionPaths(\OCP\Files\Storage\IStorage $sourceStorage, string $sourceInternalPath): array {
+		$curr = $sourceStorage;
+		for ($depth = 0; $curr !== null && $depth < 20; $depth++) {
+			if ($curr instanceof self) {
+				return $curr->protectionPaths($sourceInternalPath);
+			}
+			$curr = $curr instanceof Wrapper ? $curr->getWrapperStorage() : null;
+		}
+		$path = trim($sourceInternalPath, '/');
+		if ($path === '' || $path === '.') {
+			return [];
+		}
+		return str_starts_with($path, 'files/') ? [$path, substr($path, strlen('files/'))] : [$path];
+	}
+
+	/** @param list<string> $paths */
+	private function anyInScope(array $paths): bool {
+		foreach ($paths as $path) {
+			if ($this->protectionChecker->isProtectedOrParentProtected($path)) {
+				return true;
+			}
+		}
+		return false;
+	}
+
+	/**
+	 * Same rule as ProtectionPlugin::beforeCopy(). A copy takes nothing away from the
+	 * protected folder, so its content (files, and folders with no protected folder
+	 * inside) may be copied anywhere. Refused: copying a protected folder itself, or a
+	 * folder that contains one, unless both source and target are inside protected
+	 * folders.
+	 *
+	 * @param list<string> $sourcePaths
+	 * @param list<string> $targetPaths
+	 * @throws FolderLocked
+	 */
+	private function assertCopyAllowed(array $sourcePaths, array $targetPaths): void {
+		[$direct, $withChild, $inside] = $this->classify($sourcePaths);
+		if ($direct === null && $withChild === null) {
+			return;
+		}
+		if ($direct === null && $inside && $this->anyInScope($targetPaths)) {
+			return;
+		}
+		$this->sendProtectionNotification($direct ?? $withChild, 'copy');
+		throw new FolderLocked($direct !== null
+			? $this->t('This folder is protected and cannot be copied.')
+			: $this->t('This folder contains protected folders and cannot be copied.'));
+	}
+
+	/**
+	 * Moving out of a protected folder takes the item away from it, like deleting it,
+	 * and is limited the same way: by the mass deletion guard, which counts every MOVE
+	 * whose source is inside a protected folder (ProtectionPlugin::beforeUnbind()). So the
+	 * content (files, and folders with no protected folder inside) may be moved anywhere.
+	 * Refused unless the target is inside a protected folder too: moving a protected
+	 * folder itself, or a folder inside one that contains a protected folder.
+	 *
+	 * @param list<string> $sourcePaths
+	 * @param list<string> $targetPaths
+	 * @throws FolderLocked
+	 */
+	private function assertMoveAllowed(array $sourcePaths, array $targetPaths, string $source, string $target): void {
+		[$direct, $withChild, $inside] = $this->classify($sourcePaths);
+		$guarded = $direct ?? ($inside ? $withChild : null);
+		if ($guarded !== null && !$this->anyInScope($targetPaths)) {
+			$this->logger()->warning("FolderProtection: blocked rename/move out of protected folder: $source → $target");
+			$this->sendProtectionNotification($guarded, 'move');
+			throw new FolderLocked($direct !== null
+				? $this->t('This folder is protected and cannot be moved.')
+				: $this->t('This folder contains protected folders and cannot be moved.'));
+		}
+		foreach ($targetPaths as $path) {
+			if ($this->protectionChecker->isProtected($path)) {
+				$this->logger()->warning("FolderProtection: blocked rename to protected path: $target");
+				throw new FolderLocked($this->t('Cannot move to a protected folder path.'));
+			}
+		}
+	}
+
+	/**
+	 * Where an item stands: the first of its paths that is protected itself, the first
+	 * that contains a protected folder, and whether it is inside a protected folder.
+	 *
+	 * @param list<string> $paths
+	 * @return array{0: ?string, 1: ?string, 2: bool}
+	 */
+	private function classify(array $paths): array {
+		$direct = null;
+		$withChild = null;
+		$inside = false;
+		foreach ($paths as $path) {
+			$isProtected = $this->protectionChecker->isProtected($path);
+			if ($isProtected) {
+				$direct ??= $path;
+			} elseif ($this->protectionChecker->hasProtectedDescendant($path)) {
+				$withChild ??= $path;
+			}
+			if (!$isProtected && $this->protectionChecker->isProtectedOrParentProtected($path)) {
+				$inside = true;
+			}
+		}
+		return [$direct, $withChild, $inside];
 	}
 
 	/**
@@ -171,22 +309,10 @@ class StorageWrapper extends Wrapper {
 	 * @throws FolderLocked
 	 */
 	private function assertSameStorageMoveAllowed(string $source, string $target): void {
-		$srcPath = $this->buildCheckPath($source);
-		$tgtPath = $this->buildCheckPath($target);
-		if ($this->isTrashTarget($target) && $this->isDeletableByPolicy($srcPath)) {
+		if ($this->isTrashTarget($target) && $this->isDeletableByPolicy($this->buildCheckPath($source))) {
 			return;
 		}
-		// Block only when moving OUT of a protected scope; renaming within the same
-		// protected folder (e.g. write-to-temp-then-rename sync pattern) must stay allowed.
-		if ($this->isProtectedAny($srcPath) && !$this->isProtectedAny($tgtPath)) {
-			\OCP\Server::get(LoggerInterface::class)->warning("FolderProtection: blocked rename/move out of protected folder: $source → $target");
-			$this->sendProtectionNotification($srcPath, 'move');
-			throw new FolderLocked($this->t('This folder is protected and cannot be moved.'));
-		}
-		if ($this->protectionChecker->isProtected($tgtPath)) {
-			\OCP\Server::get(LoggerInterface::class)->warning("FolderProtection: blocked rename to protected path: $target");
-			throw new FolderLocked($this->t('Cannot move to a protected folder path.'));
-		}
+		$this->assertMoveAllowed($this->protectionPaths($source), $this->protectionPaths($target), $source, $target);
 	}
 
 	public function rename(string $source, string $target): bool {
@@ -203,13 +329,13 @@ class StorageWrapper extends Wrapper {
 	}
 
 	public function copyFromStorage(\OCP\Files\Storage\IStorage $sourceStorage, string $sourceInternalPath, string $targetInternalPath): bool {
-		if (!empty($sourceInternalPath) && $this->isProtectedAny($sourceInternalPath)) {
-			$this->sendProtectionNotification($sourceInternalPath, 'copy');
-			throw new FolderLocked($this->t('This folder is protected and cannot be copied.'));
-		}
+		$targetPaths = $this->protectionPaths($targetInternalPath);
+		$this->assertCopyAllowed($this->sourceProtectionPaths($sourceStorage, $sourceInternalPath), $targetPaths);
 
-		if ($this->protectionChecker->isProtected($targetInternalPath)) {
-			throw new FolderLocked($this->t('Cannot copy into protected folders.'));
+		foreach ($targetPaths as $path) {
+			if ($this->protectionChecker->isProtected($path)) {
+				throw new FolderLocked($this->t('Cannot copy into protected folders.'));
+			}
 		}
 
 		return parent::copyFromStorage($sourceStorage, $sourceInternalPath, $targetInternalPath);
@@ -225,13 +351,7 @@ class StorageWrapper extends Wrapper {
 		if ($this->isTrashTarget($targetInternalPath) && $this->isDeletableByPolicy($sourceInternalPath)) {
 			return parent::moveFromStorage($sourceStorage, $sourceInternalPath, $targetInternalPath);
 		}
-		if ($this->isProtectedAny($sourceInternalPath)) {
-			$this->sendProtectionNotification($sourceInternalPath, 'move');
-			throw new FolderLocked($this->t('This folder is protected and cannot be moved.'));
-		}
-		if ($this->protectionChecker->isProtected($targetInternalPath)) {
-			throw new FolderLocked($this->t('Cannot move to a protected folder path.'));
-		}
+		$this->assertMoveAllowed($this->sourceProtectionPaths($sourceStorage, $sourceInternalPath), $this->protectionPaths($targetInternalPath), $sourceInternalPath, $targetInternalPath);
 		return parent::moveFromStorage($sourceStorage, $sourceInternalPath, $targetInternalPath);
 	}
 
